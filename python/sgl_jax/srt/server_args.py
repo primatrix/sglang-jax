@@ -231,6 +231,9 @@ class ServerArgs:
     speculative_algorithm: str | None = None
     speculative_draft_model_path: str | None = None
     speculative_draft_model_revision: str | None = None
+    speculative_draft_device_indexes: list[int] | None = None
+    speculative_stream_buffer_tokens: int = 32
+    speculative_stream_wait_ms: float = 0.0
     speculative_num_steps: int = 4
     speculative_eagle_topk: int = 5
     speculative_num_draft_tokens: int = 4
@@ -1606,6 +1609,24 @@ class ServerArgs:
             default=ServerArgs.speculative_num_steps,
         )
         parser.add_argument(
+            "--speculative-draft-device-indexes",
+            type=int,
+            nargs="+",
+            help="Device indexes for the standalone draft TP mesh.",
+        )
+        parser.add_argument(
+            "--speculative-stream-buffer-tokens",
+            type=int,
+            default=ServerArgs.speculative_stream_buffer_tokens,
+            help="Maximum queued standalone draft tokens per request.",
+        )
+        parser.add_argument(
+            "--speculative-stream-wait-ms",
+            type=float,
+            default=ServerArgs.speculative_stream_wait_ms,
+            help="Maximum wait in milliseconds for an empty single-request draft queue.",
+        )
+        parser.add_argument(
             "--speculative-eagle-topk",
             type=int,
             help="The number of tokens sampled from the draft model in eagle2 each step.",
@@ -1992,9 +2013,16 @@ class ServerArgs:
         # Check LoRA configuration
         self.check_lora_server_args()
 
+        if self.uses_external_draft():
+            self.check_external_draft_args()
+
         # Speculative overlap uses a fused linear-chain path or DFlash's
         # dedicated relay-backed draft/verify path.
-        if self.speculative_algorithm is not None and not self.disable_overlap_schedule:
+        if (
+            self.speculative_algorithm is not None
+            and not self.uses_external_draft()
+            and not self.disable_overlap_schedule
+        ):
             supports_nextn_overlap = (
                 self.speculative_algorithm == "NEXTN"
                 and self.speculative_eagle_topk == 1
@@ -2073,6 +2101,52 @@ class ServerArgs:
                 raise ValueError("DFLASH does not support LoRA.")
             if self.grammar_backend not in (None, "none"):
                 raise ValueError("DFLASH does not support constrained decoding.")
+
+    def uses_external_draft(self) -> bool:
+        return self.speculative_algorithm == "STANDALONE" and (
+            self.speculative_draft_device_indexes is not None
+        )
+
+    def check_external_draft_args(self):
+        target = self.device_indexes or []
+        draft = self.speculative_draft_device_indexes or []
+        if len(set(target)) != self.tp_size or len(target) != self.tp_size:
+            raise ValueError("STANDALONE requires --device-indexes with one index per TP device")
+        if (
+            len(set(draft)) != self.tp_size
+            or len(draft) != self.tp_size
+            or set(target) & set(draft)
+        ):
+            raise ValueError(
+                "STANDALONE requires a disjoint TP mesh in --speculative-draft-device-indexes"
+            )
+        if self.device != "tpu" or self.nnodes != 1 or self.dp_size != 1:
+            raise ValueError("STANDALONE requires native single-host TPU and DP=1")
+        if (
+            self.attention_backend != "fa"
+            or self.pd_disaggregation
+            or self.disaggregation_mode != "null"
+        ):
+            raise ValueError("STANDALONE requires native FA attention and a unified scheduler")
+        if (
+            self.enable_mixed_chunk
+            or self.enable_lora
+            or self.skip_tokenizer_init
+            or self.multimodal
+        ):
+            raise ValueError(
+                "STANDALONE requires text-only, unmixed prefill with a tokenizer and no LoRA"
+            )
+        if self.hicache_storage != "disable":
+            raise ValueError("STANDALONE requires device-resident KV cache")
+        if not self.speculative_draft_model_path:
+            raise ValueError("STANDALONE requires --speculative-draft-model-path")
+        if not 1 <= self.speculative_num_draft_tokens <= self.speculative_stream_buffer_tokens:
+            raise ValueError(
+                "STANDALONE requires a positive verify width within the stream capacity"
+            )
+        if not 0 <= self.speculative_stream_wait_ms < float("inf"):
+            raise ValueError("STANDALONE requires a finite non-negative stream wait")
 
     def check_lora_server_args(self):
         """Validate and normalize LoRA-related server arguments."""

@@ -442,9 +442,10 @@ class SchedulerOutputProcessorMixin:
             # accept_lens_list = result.accept_lens.tolist()
 
         # TODO: Speculative decoding support for DP
-        if not is_spec_decode:
+        external_verify = result.external_verify
+        if external_verify is None and not is_spec_decode:
             self.num_generated_tokens += batch.batch_size()
-        else:
+        elif is_spec_decode:
             self.account_spec_decode_tokens(batch, next_token_ids)
         # FIXME(pc) add spec decode metrics
 
@@ -466,7 +467,9 @@ class SchedulerOutputProcessorMixin:
         self.token_to_kv_pool_allocator.free_group_begin()
 
         # Process each DP rank's requests (unified for all dp_size >= 1)
-        per_dp_bs_size = batch.per_dp_bs_size  # Padded batch size per DP rank
+        per_dp_bs_size = (
+            len(next_token_ids) if external_verify is not None else batch.per_dp_bs_size
+        )
         # Flat index across all DP ranks. logprob arrays in `logits_output`
         # / `next_token_logprobs` have already been reordered to original-req
         # order in tp_worker via `logits_indices_selector`. Increment for
@@ -484,6 +487,8 @@ class SchedulerOutputProcessorMixin:
             # Skip empty DP ranks
             if not reqs or not dp_output_ids:
                 continue
+            if external_verify is not None:
+                info.output_ids = np.empty(len(reqs), dtype=np.int32)
 
             # Check finish condition for each request in this DP rank
             for i, (req, next_token_id) in enumerate(zip(reqs, dp_output_ids)):
@@ -500,13 +505,28 @@ class SchedulerOutputProcessorMixin:
                 req.latest_bid = result.bid
 
                 new_accepted_len = 1
-                if not is_spec_decode:
+                if external_verify is not None:
+                    accepted, widths = external_verify
+                    new_accepted_len = 0
+                    for token in next_token_id:
+                        req.output_ids.append(token)
+                        req.check_finished()
+                        new_accepted_len += 1
+                        if req.finished():
+                            break
+                    self.external_stream.finish_verify(
+                        batch, i, new_accepted_len, accepted[i], widths[i]
+                    )
+                    info.output_ids[i] = req.output_ids[-1]
+                    self.num_generated_tokens += new_accepted_len
+                elif not is_spec_decode:
                     req.output_ids.append(next_token_id)
                 elif self.spec_algorithm.is_eagle() or self.spec_algorithm.is_dflash_family():
                     req.output_ids.extend([int(t) for t in next_token_id])
                     new_accepted_len = len(next_token_id)
 
-                req.check_finished(new_accepted_len)
+                if external_verify is None:
+                    req.check_finished(new_accepted_len)
 
                 if req.finished():
                     self.maybe_collect_routed_experts(req)

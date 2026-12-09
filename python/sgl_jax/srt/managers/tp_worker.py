@@ -495,7 +495,7 @@ class ModelWorker:
                 model_worker_batch
             )
 
-        if sampling_metadata is None:
+        if sampling_metadata is None and not skip_sample:
             sampling_metadata = SamplingMetadata.from_model_worker_batch(
                 model_worker_batch,
                 0,
