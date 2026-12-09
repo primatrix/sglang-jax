@@ -10,6 +10,7 @@ For model-specific onboarding, use the [cookbook overview](../cookbook_overview.
 |---|---|
 | [Contribution Guide](contribution_guide.md) | First PR workflow, setup, testing, and review expectations. |
 | [Benchmark and Profiling](benchmark_and_profiling.md) | Benchmark commands and profiling workflow. |
+| [SSD Migration](ssd_migration.md) | SGLang-JAX SSD plan and TorchTPU experiment history. |
 | [CI Architecture](ci_architecture.md) | Pull request and nightly CI structure. |
 | [JAX Tutorial](jax_tutorial.md) | JAX concepts for contributors. |
 | [Release Process](release_process.md) | Release checklist. |
