@@ -475,7 +475,7 @@ def test_failed_forward_kv_is_never_inherited():
     assert allocator.available_size() == 512
 
 
-def test_standalone_allows_smaller_draft_mesh_and_checks_verify_width(monkeypatch):
+def test_standalone_checks_serial_shared_mesh_and_ssd_disjoint_mesh(monkeypatch):
     from sgl_jax.srt.server_args import ServerArgs
 
     monkeypatch.delenv("JAX_PLATFORMS", raising=False)
@@ -484,7 +484,7 @@ def test_standalone_allows_smaller_draft_mesh_and_checks_verify_width(monkeypatc
         tp_size=4,
         device="tpu",
         device_indexes=[0, 1, 2, 3],
-        speculative_draft_device_indexes=[6, 7],
+        speculative_draft_device_indexes=None,
         speculative_algorithm="STANDALONE",
         speculative_draft_model_path="draft",
         attention_backend="fa",
@@ -492,6 +492,10 @@ def test_standalone_allows_smaller_draft_mesh_and_checks_verify_width(monkeypatc
     assert args.uses_standalone_draft()
     assert not args.uses_ssd_standalone()
     args.check_standalone_draft_args()
+    assert args.speculative_draft_device_indexes == [0, 1, 2, 3]
+    args.speculative_draft_device_indexes = [6, 7]
+    with pytest.raises(ValueError, match="share Target devices"):
+        args.check_standalone_draft_args()
     args.speculative_standalone_mode = "ssd"
     assert args.uses_ssd_standalone()
     args.speculative_draft_device_indexes = [6]
@@ -525,6 +529,7 @@ def test_standalone_tpu_roles_get_disjoint_process_visibility(monkeypatch):
         device="tpu",
         device_indexes=[0, 1, 2, 3],
         speculative_draft_device_indexes=[6, 7],
+        speculative_standalone_mode="ssd",
         uses_standalone_draft=lambda: True,
     )
     isolate_target_devices(args)
@@ -537,6 +542,30 @@ def test_standalone_tpu_roles_get_disjoint_process_visibility(monkeypatch):
     assert draft_args.speculative_draft_device_indexes == [0, 1]
     assert os.environ["TPU_VISIBLE_CHIPS"] == "6,7"
     assert os.environ["TPU_CHIPS_PER_PROCESS_BOUNDS"] == "1,2,1"
+
+
+def test_serial_standalone_reuses_target_process_visibility(monkeypatch):
+    from sgl_jax.srt.speculative.standalone_devices import isolate_target_devices
+
+    for name in (
+        "TPU_PROCESS_BOUNDS",
+        "TPU_CHIPS_PER_PROCESS_BOUNDS",
+        "TPU_VISIBLE_CHIPS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    args = SimpleNamespace(
+        device="tpu",
+        device_indexes=[2, 3, 4, 5],
+        speculative_draft_device_indexes=None,
+        speculative_standalone_mode="serial",
+        uses_standalone_draft=lambda: True,
+    )
+    isolate_target_devices(args)
+    assert args.standalone_target_device_indexes == [2, 3, 4, 5]
+    assert args.standalone_draft_device_indexes == [2, 3, 4, 5]
+    assert args.device_indexes == [0, 1, 2, 3]
+    assert args.speculative_draft_device_indexes == [0, 1, 2, 3]
+    assert os.environ["TPU_VISIBLE_CHIPS"] == "2,3,4,5"
 
 
 @pytest.mark.parametrize("tp_size", [1, 2, 4])

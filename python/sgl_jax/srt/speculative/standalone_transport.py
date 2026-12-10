@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import multiprocessing as mp
 import os
+import queue
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Protocol
 
@@ -16,10 +17,21 @@ from sgl_jax.srt.speculative.standalone_draft_process import (
     run_standalone_draft_process,
 )
 from sgl_jax.srt.speculative.standalone_protocol import (
+    CandidateMessage,
+    DiscardRequest,
     DraftCommand,
     DraftEvent,
+    ErrorMessage,
+    GenerateRequest,
+    OpenRequest,
+    OutcomeMessage,
+    ReadyMessage,
     ShutdownRequest,
+    SnapshotMessage,
+    SnapshotRequest,
+    StoppedMessage,
 )
+from sgl_jax.utils import get_exception_traceback
 
 if TYPE_CHECKING:
     from sgl_jax.srt.server_args import ServerArgs
@@ -37,6 +49,105 @@ class DraftTransport(Protocol):
     def is_alive(self) -> bool: ...
 
     def close(self) -> None: ...
+
+
+class SerialDraftTransport:
+    """Run the serial Draft engine on the Target process and mesh."""
+
+    def __init__(
+        self,
+        args: ServerArgs,
+        target_vocab: Mapping[str, int],
+        target_architectures: Sequence[str],
+        target_vocab_size: int,
+    ) -> None:
+        from sgl_jax.srt.speculative.standalone_draft_engine import SerialDraftEngine
+
+        self._events: queue.Queue[DraftEvent] = queue.Queue()
+        self._engine = SerialDraftEngine(
+            args,
+            target_vocab,
+            target_architectures,
+            target_vocab_size,
+        )
+        self._keys = {}
+        self._closed = False
+        self._events.put(ReadyMessage(self._engine.mode, os.getpid()))
+
+    def send(self, message: DraftCommand) -> None:
+        if self._closed:
+            raise RuntimeError("Serial Draft transport is closed")
+        try:
+            if isinstance(message, OpenRequest):
+                identity = (message.key.client_id, message.key.rid)
+                previous = self._keys.get(identity)
+                if previous is not None and previous != message.key:
+                    self._engine.discard(previous)
+                self._keys[identity] = message.key
+                self._engine.open(message.key, message.prefix)
+            elif isinstance(message, GenerateRequest):
+                identity = (message.key.client_id, message.key.rid)
+                if self._keys.get(identity) != message.key:
+                    return
+                candidates, failed = self._engine.generate(
+                    message.key, message.round_id, message.count
+                )
+                self._events.put(
+                    CandidateMessage(
+                        message.key,
+                        message.round_id,
+                        candidates,
+                        complete=True,
+                        failed=failed,
+                    )
+                )
+            elif isinstance(message, OutcomeMessage):
+                identity = (message.key.client_id, message.key.rid)
+                if self._keys.get(identity) != message.key:
+                    return
+                self._engine.commit(
+                    message.key,
+                    message.round_id,
+                    message.tokens,
+                    message.accepted_length,
+                    message.recovery_token,
+                    message.finished,
+                )
+                if message.finished:
+                    self._keys.pop(identity, None)
+            elif isinstance(message, DiscardRequest):
+                identity = (message.key.client_id, message.key.rid)
+                if self._keys.get(identity) == message.key:
+                    self._engine.discard(message.key)
+                    self._keys.pop(identity, None)
+            elif isinstance(message, SnapshotRequest):
+                self._events.put(SnapshotMessage(message.ticket, self._engine.snapshot()))
+            elif isinstance(message, ShutdownRequest):
+                self.close()
+            else:
+                raise TypeError(f"Unsupported serial Draft command: {type(message).__name__}")
+        except Exception:
+            self._events.put(
+                ErrorMessage(
+                    operation=type(message).__name__,
+                    detail=get_exception_traceback(),
+                    key=getattr(message, "key", None),
+                    round_id=getattr(message, "round_id", None),
+                )
+            )
+
+    def receive(self, timeout: float | None = None) -> DraftEvent:
+        return self._events.get(timeout=timeout)
+
+    def is_alive(self) -> bool:
+        return not self._closed
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._engine.close()
+        self._events.put(StoppedMessage())
 
 
 class DraftProcessTransport:

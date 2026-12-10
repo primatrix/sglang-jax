@@ -2119,15 +2119,24 @@ class ServerArgs:
         target = (
             getattr(self, "standalone_target_device_indexes", None) or self.device_indexes or []
         )
-        draft = self.speculative_draft_device_indexes or []
+        draft = (
+            getattr(self, "standalone_draft_device_indexes", None)
+            or self.speculative_draft_device_indexes
+            or target
+        )
         if len(set(target)) != self.tp_size or len(target) != self.tp_size:
             raise ValueError("STANDALONE requires --device-indexes with one index per TP device")
-        if not draft or len(set(draft)) != len(draft) or set(target) & set(draft):
-            raise ValueError(
-                "STANDALONE requires a disjoint TP mesh in --speculative-draft-device-indexes"
-            )
         if self.speculative_standalone_mode not in ("serial", "ssd"):
             raise ValueError("STANDALONE mode must be 'serial' or 'ssd'")
+        if self.speculative_standalone_mode == "serial":
+            if draft != target:
+                raise ValueError("Serial STANDALONE requires Draft to share Target devices")
+            self.speculative_draft_device_indexes = list(self.device_indexes or target)
+        elif not draft or len(set(draft)) != len(draft) or set(target) & set(draft):
+            raise ValueError(
+                "SSD STANDALONE requires a disjoint TP mesh in "
+                "--speculative-draft-device-indexes"
+            )
         if self.device != "tpu" or self.nnodes != 1 or self.dp_size != 1:
             raise ValueError("STANDALONE requires native single-host TPU and DP=1")
         if (

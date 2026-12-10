@@ -313,11 +313,13 @@ def persistent_reference(target, draft, template_req):
     )
 
 
-def process_isolation_lifecycle(args, target, tokenizer, template_req, mode):
-    """Run one production Target/client round against a spawned Draft process."""
+def transport_lifecycle(args, target, tokenizer, template_req, mode):
+    """Run one production round through the mode-specific Draft transport."""
     process_args = copy.copy(args)
     process_args.speculative_standalone_mode = mode
     process_args.speculative_ssd_wait_ms = 5000
+    if mode == "serial":
+        process_args.speculative_draft_device_indexes = list(range(process_args.tp_size))
     worker = StandaloneWorker(process_args, target, tokenizer)
     pool, allocator = target.get_memory_pool()
     req = copy.copy(template_req)
@@ -343,11 +345,12 @@ def process_isolation_lifecycle(args, target, tokenizer, template_req, mode):
         worker.finish_verify(batch, 0, len(outputs[0]), accepted[0], widths[0], outputs[0])
         worker.commit(req, 0)
         state = worker.snapshot()
-        assert state["draft_pid"] != os.getpid()
+        process_isolated = state["draft_pid"] != os.getpid()
+        assert process_isolated == (mode == "ssd")
         return dict(
             mode=mode,
             draft_pid=state["draft_pid"],
-            process_isolated=True,
+            process_isolated=process_isolated,
             accepted=accepted[0],
             outputs=outputs[0],
             draft=state["draft"],
@@ -564,8 +567,8 @@ def run(directory):
             mode=external.snapshot()["mode"],
         )
         persistent = persistent_reference(target, external.draft, req)
-        process_lifecycles = {
-            mode: process_isolation_lifecycle(external_args, target, tokenizer, req, mode)
+        transport_lifecycles = {
+            mode: transport_lifecycle(external_args, target, tokenizer, req, mode)
             for mode in ("serial", "ssd")
         }
         report = dict(
@@ -580,7 +583,7 @@ def run(directory):
             standalone_reference=standalone_reference,
             serial_lifecycle=serial_lifecycle,
             persistent_reference=persistent,
-            process_lifecycles=process_lifecycles,
+            transport_lifecycles=transport_lifecycles,
             stats=ssd_stats,
             target_aot_executables=dump_executables(target, directory, "target"),
             draft_aot_executables=dump_executables(external.draft, directory, "draft"),

@@ -1,4 +1,4 @@
-"""Target-side client for process-isolated standalone Draft execution."""
+"""Target-side client for serial and process-isolated standalone Draft execution."""
 
 from __future__ import annotations
 
@@ -43,6 +43,7 @@ from sgl_jax.srt.speculative.standalone_protocol import (
 from sgl_jax.srt.speculative.standalone_transport import (
     DraftProcessTransport,
     DraftTransport,
+    SerialDraftTransport,
 )
 
 if TYPE_CHECKING:
@@ -105,12 +106,15 @@ class StandaloneWorker:
         architectures = target.model_config.hf_config.architectures
         if architectures != ["Qwen3ForCausalLM"]:
             raise ValueError("STANDALONE currently supports Qwen3ForCausalLM")
-        self.transport = transport or DraftProcessTransport(
-            args,
-            tokenizer.get_vocab(),
-            architectures,
-            target.model_config.vocab_size,
-        )
+        if transport is None:
+            transport_cls = SerialDraftTransport if self.mode == "serial" else DraftProcessTransport
+            transport = transport_cls(
+                args,
+                tokenizer.get_vocab(),
+                architectures,
+                target.model_config.vocab_size,
+            )
+        self.transport = transport
         try:
             ready = self.transport.receive(timeout=600)
         except queue.Empty as exc:

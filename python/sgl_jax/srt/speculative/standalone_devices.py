@@ -50,6 +50,10 @@ def isolate_target_devices(args: ServerArgs) -> ServerArgs:
         raise ValueError("STANDALONE requires Target device indexes")
     physical = list(args.device_indexes)
     args.standalone_target_device_indexes = physical
+    if args.speculative_standalone_mode == "serial":
+        draft_physical = list(args.speculative_draft_device_indexes or physical)
+        args.standalone_draft_device_indexes = draft_physical
+        args.speculative_draft_device_indexes = list(range(len(draft_physical)))
     os.environ.update(_tpu_environment(physical))
     args.device_indexes = list(range(len(physical)))
     return args

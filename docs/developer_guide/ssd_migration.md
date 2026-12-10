@@ -1,6 +1,6 @@
 # SSD 迁移到 SGLang-JAX
 
-项目从 SGLang-JAX 本地 `main` 的 `ae890f343` 开始。这里保存 SSD 的协议、实现入口和 TPU 验收计划。TorchTPU 跑分和复现方式见 [SSD 历史实验](ssd_torchtpu_experiments.md)。`STANDALONE` 是独立 Target/Draft 进程的统一入口；其中 `serial` 是同步基线，`ssd` 在 Draft 进程内使用异步多分支缓存。
+项目从 SGLang-JAX 本地 `main` 的 `ae890f343` 开始。这里保存 SSD 的协议、实现入口和 TPU 验收计划。TorchTPU 跑分和复现方式见 [SSD 历史实验](ssd_torchtpu_experiments.md)。`STANDALONE` 是统一入口；其中 `serial` 在 Target 进程和 mesh 上同步执行 Draft，作为传统基线，`ssd` 使用独立 Draft 进程和异步多分支缓存。
 
 ## 目标与第一阶段范围
 
@@ -17,11 +17,11 @@
 
 | 路径 | 接入工作 |
 | --- | --- |
-| `python/sgl_jax/srt/managers/scheduler.py` | 启动 Target 侧 standalone client，接收候选并安排 verify；退出时关闭 Draft 子进程。 |
+| `python/sgl_jax/srt/managers/scheduler.py` | 启动 Target 侧 standalone client，接收候选并安排 verify；退出时关闭 Draft transport。 |
 | `python/sgl_jax/srt/managers/scheduler_output_processor_mixin.py` | 从 verify 已提交的 token 中取得接受长度和 bonus，发送更新。请求结束时发清理消息。 |
-| `python/sgl_jax/srt/speculative/standalone_worker.py` | Target 侧 verify、候选缓存和 Draft 进程 transport。 |
+| `python/sgl_jax/srt/speculative/standalone_worker.py` | Target 侧 verify、候选缓存和模式对应的 Draft transport。 |
 | `python/sgl_jax/srt/speculative/standalone_protocol.py` | 固定的请求 key、round、candidate、outcome 和生命周期消息。 |
-| `python/sgl_jax/srt/speculative/standalone_transport.py` | 当前一对一的本地 spawn/queue transport；后续多 Target/Draft 路由替换这一层。 |
+| `python/sgl_jax/srt/speculative/standalone_transport.py` | serial 的同进程同步 transport 和 SSD 的本地 spawn/queue transport；后续多 Target/Draft 路由替换这一层。 |
 | `python/sgl_jax/srt/speculative/standalone_draft_process.py` | Draft 子进程命令循环；模型和 KV 不跨进程。 |
 | `python/sgl_jax/srt/speculative/standalone_draft_engine.py` | serial 生成和 SSD producer/分支执行。 |
 | `python/sgl_jax/srt/speculative/standalone_draft_state.py`、`standalone_draft_kv.py` | Draft 请求树、分支选择、分页 KV 引用及回收。 |
@@ -38,11 +38,12 @@
 
 ## 当前实现与本地验证
 
-使用 `--speculative-algorithm STANDALONE` 配合 `--speculative-draft-device-indexes`
-启用独立 Draft 进程和 mesh。`--speculative-standalone-mode serial` 是默认同步路径：每轮先由
-Draft 串行生成候选，再交给 Target verify。显式选择 `--speculative-standalone-mode ssd`
-后在 Draft 子进程启动 producer、outcome branches 和 Target/Draft overlap。Target TP 来自
-`--tp-size`，Draft TP 来自 Draft device indexes 的数量，两组设备必须互不重叠。
+使用 `--speculative-algorithm STANDALONE` 启用 standalone Draft。
+`--speculative-standalone-mode serial` 是默认同步路径：Draft 与 Target 共享进程和设备，
+每轮先由 Draft 串行生成候选，再交给 Target verify。显式选择
+`--speculative-standalone-mode ssd` 后在独立 Draft 子进程启动 producer、outcome branches 和
+Target/Draft overlap。Target TP 来自 `--tp-size`；serial 的 Draft 使用同一 mesh，SSD 的 Draft TP
+来自 Draft device indexes 的数量，并且两组设备必须互不重叠。
 `--speculative-num-draft-tokens 4` 表示每个请求最多三个候选和一个 Target bonus，
 完整窗口的固定 fan-out 为 `acc_len=0/1/2/3` 各一条。部分回包只准备实际窗口对应的结果。
 
@@ -52,13 +53,15 @@ Draft 保留每个位置的 top-2。拒绝位置排除当前候选后取最高�
 Target 返回的接受长度和真实 bonus 用于选择分支，完整或部分就绪的候选可供下一轮验证。
 未命中时从真实确认前缀恢复，候选为空时尝试已确认历史的 n-gram，查不到则由 Target 推进。
 
-KV 分配和释放全部由 Draft 进程执行。分支共享完整且不可变的前缀页，未满尾页在私有页
+KV 分配和释放全部由拥有 Draft engine 的 transport 执行；SSD 中该 owner 是 Draft 子进程。
+分支共享完整且不可变的前缀页，未满尾页在私有页
 重新计算。引用计数保护共享页，命中时保留原分支对象，未命中时建立新对象。
 迟到 forward 仅允许向当前活跃节点发布，失效 KV 在 forward 完成后回收。
 
-Target 与 Draft 使用 spawn 隔离，消息通过有界 multiprocessing queue 传输。热路径不传
-`Req`、JAX array 或 KV，只传 `RequestKey(client_id, rid, generation)`、`round_id`、候选 token、接受长度
-和 recovery token。所有迟到消息按 key 和 round 丢弃。TPU 进程在 PJRT 初始化前分别设置
+SSD 的 Target 与 Draft 使用 spawn 隔离，消息通过有界 multiprocessing queue 传输；serial
+transport 在 Target 进程内同步处理相同消息。热路径不传 `Req`、JAX array 或 KV，只传
+`RequestKey(client_id, rid, generation)`、`round_id`、候选 token、接受长度和 recovery token。
+所有迟到消息按 key 和 round 丢弃。SSD 两个 TPU 进程在 PJRT 初始化前分别设置
 `TPU_VISIBLE_CHIPS`、process bounds 和进程内本地设备索引；该拓扑设置尚未在真实 TPU 验证。
 
 本地 CPU 测试使用真实 KV allocator 和受控模型输出，覆盖多请求 ragged verify、
@@ -80,8 +83,8 @@ python benchmark/ssd/cpu_aot_smoke.py --output-dir /tmp/ssd-cpu-aot
 
 本次验证通过两侧 BS=1/2/4/8/16 的 extend/decode，共 20 个模型 AOT executable，
 重复执行输出一致，并通过真实模型 forward 完成四分支生成、全接受验证、缓存命中与回收。
-脚本还通过正式 `StandaloneWorker` 分别 spawn serial 和 SSD Draft 进程，验证 PID 隔离、
-candidate/outcome 通信、分支提交、snapshot 和正常 shutdown。
+脚本还通过正式 `StandaloneWorker` 运行同进程 serial transport 和 spawn SSD Draft transport，
+验证 PID 归属、candidate/outcome 通信、分支提交、snapshot 和正常 shutdown。
 输出目录保存 `report.json` 和 executable HLO。该检查发现并修复了 TP 词表分片上直接
 调用 `lax.top_k` 的编译错误，现在只汇总各 shard 的局部 top-2 候选。
 
@@ -121,8 +124,9 @@ Draft 模型 HLO 返回每个 TP rank 的本地词表 logits（本配置 BS=1 �
 selection executable。后续应补 selection HLO，并评估将 head/top-2 纳入同一编译边界；
 本地 logits 输出不等于完整词表跨设备 all-gather，现有 top-2 只交换局部候选。
 
-`StandaloneWorker` 只持有 Target verify 和 Draft transport。Draft 子进程独占 Draft mesh、
-模型、KV 和分支状态。`serial` 模式同步推进 active Draft 链，按真实接受长度保留共同 KV
+`StandaloneWorker` 只持有 Target verify 和 Draft transport。serial transport 在 Target 进程和
+mesh 上持有 Draft 模型与 KV；SSD Draft 子进程独占分离 mesh、模型、KV 和分支状态。
+`serial` 模式同步推进 active Draft 链，按真实接受长度保留共同 KV
 前缀并回滚拒绝后缀；`ssd` 模式额外启动 producer，准备接受长度对应的 outcome branches。
 scheduler 只依赖 standalone 接口，不直接依赖 SSD engine。
 
