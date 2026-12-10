@@ -442,8 +442,8 @@ class SchedulerOutputProcessorMixin:
             # accept_lens_list = result.accept_lens.tolist()
 
         # TODO: Speculative decoding support for DP
-        external_verify = result.external_verify
-        if external_verify is None and not is_spec_decode:
+        standalone_verify = result.standalone_verify
+        if standalone_verify is None and not is_spec_decode:
             self.num_generated_tokens += batch.batch_size()
         elif is_spec_decode:
             self.account_spec_decode_tokens(batch, next_token_ids)
@@ -468,7 +468,7 @@ class SchedulerOutputProcessorMixin:
 
         # Process each DP rank's requests (unified for all dp_size >= 1)
         per_dp_bs_size = (
-            len(next_token_ids) if external_verify is not None else batch.per_dp_bs_size
+            len(next_token_ids) if standalone_verify is not None else batch.per_dp_bs_size
         )
         # Flat index across all DP ranks. logprob arrays in `logits_output`
         # / `next_token_logprobs` have already been reordered to original-req
@@ -487,7 +487,7 @@ class SchedulerOutputProcessorMixin:
             # Skip empty DP ranks
             if not reqs or not dp_output_ids:
                 continue
-            if external_verify is not None:
+            if standalone_verify is not None:
                 info.output_ids = np.empty(len(reqs), dtype=np.int32)
 
             # Check finish condition for each request in this DP rank
@@ -505,8 +505,8 @@ class SchedulerOutputProcessorMixin:
                 req.latest_bid = result.bid
 
                 new_accepted_len = 1
-                if external_verify is not None:
-                    accepted, widths = external_verify
+                if standalone_verify is not None:
+                    accepted, widths = standalone_verify
                     new_accepted_len = 0
                     for token in next_token_id:
                         req.output_ids.append(token)
@@ -514,7 +514,7 @@ class SchedulerOutputProcessorMixin:
                         new_accepted_len += 1
                         if req.finished():
                             break
-                    self.external_stream.finish_verify(
+                    self.standalone_worker.finish_verify(
                         batch,
                         i,
                         new_accepted_len,
@@ -530,7 +530,7 @@ class SchedulerOutputProcessorMixin:
                     req.output_ids.extend([int(t) for t in next_token_id])
                     new_accepted_len = len(next_token_id)
 
-                if external_verify is None:
+                if standalone_verify is None:
                     req.check_finished(new_accepted_len)
 
                 if req.finished():

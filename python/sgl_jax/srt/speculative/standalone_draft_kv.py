@@ -1,17 +1,28 @@
-"""Producer-owned reference counts for SSD's shared immutable KV pages."""
+"""Producer-owned reference counts for standalone Draft KV pages."""
+
+from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 
+from sgl_jax.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sgl_jax.srt.speculative.standalone_draft_state import DraftNode
+
 
 class DraftKV:
-    def __init__(self, pool, allocator):
+    def __init__(
+        self,
+        pool: Any,
+        allocator: BaseTokenToKVPoolAllocator,
+    ) -> None:
         self.pool = pool
         self.allocator = allocator
-        self.references = Counter()
+        self.references: Counter[int] = Counter()
 
-    def initialize(self, node):
+    def initialize(self, node: DraftNode) -> bool:
         if node.req_pool_idx is not None:
             return True
         if self.pool.alloc([node]) is None:
@@ -37,14 +48,22 @@ class DraftKV:
         node.source = None
         return True
 
-    def allocate(self, nodes, tokens):
+    def allocate(
+        self,
+        nodes: Sequence[DraftNode],
+        tokens: Sequence[Sequence[int]],
+    ) -> np.ndarray | None:
         slots = self.reserve(nodes, [len(ids) for ids in tokens])
         if slots is not None:
             for node, ids in zip(nodes, tokens, strict=True):
                 node.processed.extend(ids)
         return slots
 
-    def reserve(self, nodes, widths):
+    def reserve(
+        self,
+        nodes: Sequence[DraftNode],
+        widths: Sequence[int] | np.ndarray,
+    ) -> np.ndarray | None:
         """Reserve slots without claiming that their input KV has been computed."""
         starts = np.array([len(node.processed) for node in nodes], dtype=np.int32)
         widths = np.asarray(widths, dtype=np.int32)
@@ -72,7 +91,12 @@ class DraftKV:
             offset += width
         return slots
 
-    def cancel(self, nodes, starts, widths):
+    def cancel(
+        self,
+        nodes: Sequence[DraftNode],
+        starts: Sequence[int] | np.ndarray,
+        widths: Sequence[int] | np.ndarray,
+    ) -> None:
         """Undo unsubmitted reservations, including new pages at a boundary."""
         size = self.allocator.page_size
         for node, start, width in zip(nodes, starts, widths, strict=True):
@@ -88,7 +112,27 @@ class DraftKV:
             self.allocator.free(release)
             slots[start : start + width] = 0
 
-    def free(self, node):
+    def truncate(self, node: DraftNode, keep: int) -> None:
+        """Rollback a node while preserving the complete pages in its live prefix."""
+        if node.req_pool_idx is None or keep >= len(node.processed):
+            return
+        size = self.allocator.page_size
+        slots = self.pool.req_to_token[node.req_pool_idx]
+        release_from = (int(keep) + size - 1) // size * size
+        release = slots[release_from : len(node.processed) : size].copy()
+        freed = []
+        for slot in release:
+            page = int(slot) // size
+            self.references[page] -= 1
+            if self.references[page] == 0:
+                del self.references[page]
+                freed.append(int(slot))
+        if freed:
+            self.allocator.free(np.asarray(freed, dtype=np.int32))
+        slots[keep : len(node.processed)] = 0
+        del node.processed[keep:]
+
+    def free(self, node: DraftNode) -> None:
         if node.req_pool_idx is None:
             return
         size = self.allocator.page_size

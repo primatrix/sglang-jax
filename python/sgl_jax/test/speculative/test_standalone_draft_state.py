@@ -1,6 +1,6 @@
 import pytest
 
-from sgl_jax.srt.speculative.external_stream_state import (
+from sgl_jax.srt.speculative.standalone_draft_state import (
     DraftStream,
     first_released_slot,
     verify_greedy,
@@ -55,7 +55,7 @@ def test_reclaim_only_whole_pages_beyond_the_live_prefix(keep, page_size, expect
 
 
 def make_ssd_request():
-    from sgl_jax.srt.speculative.external_stream_state import DraftNode, DraftRequest
+    from sgl_jax.srt.speculative.standalone_draft_state import DraftNode, DraftRequest
 
     node = DraftNode(DraftStream([10], 4))
     for position, token in enumerate([11, 12, 13, 14], 1):
@@ -128,7 +128,7 @@ def test_verify_target_bonus_at_every_acceptance_length(count):
 
 
 def test_ngram_uses_only_confirmed_history():
-    from sgl_jax.srt.speculative.external_stream_state import ngram_proposals
+    from sgl_jax.srt.speculative.standalone_draft_state import ngram_proposals
 
     assert ngram_proposals([1, 2, 3, 4, 7, 8, 1, 2, 3, 4], 3) == [7, 8, 1]
     assert ngram_proposals([9], 3) == []

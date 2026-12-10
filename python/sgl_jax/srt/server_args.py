@@ -232,8 +232,9 @@ class ServerArgs:
     speculative_draft_model_path: str | None = None
     speculative_draft_model_revision: str | None = None
     speculative_draft_device_indexes: list[int] | None = None
-    speculative_stream_buffer_tokens: int = 32
-    speculative_stream_wait_ms: float = 0.0
+    speculative_standalone_mode: str = "serial"
+    speculative_standalone_buffer_tokens: int = 32
+    speculative_ssd_wait_ms: float = 0.0
     speculative_num_steps: int = 4
     speculative_eagle_topk: int = 5
     speculative_num_draft_tokens: int = 4
@@ -1615,16 +1616,22 @@ class ServerArgs:
             help="Device indexes for the standalone draft TP mesh.",
         )
         parser.add_argument(
-            "--speculative-stream-buffer-tokens",
+            "--speculative-standalone-mode",
+            choices=["serial", "ssd"],
+            default=ServerArgs.speculative_standalone_mode,
+            help="Standalone Draft execution: synchronous serial or SSD outcome branches.",
+        )
+        parser.add_argument(
+            "--speculative-standalone-buffer-tokens",
             type=int,
-            default=ServerArgs.speculative_stream_buffer_tokens,
+            default=ServerArgs.speculative_standalone_buffer_tokens,
             help="Maximum queued standalone draft tokens per request.",
         )
         parser.add_argument(
-            "--speculative-stream-wait-ms",
+            "--speculative-ssd-wait-ms",
             type=float,
-            default=ServerArgs.speculative_stream_wait_ms,
-            help="Maximum wait in milliseconds for an empty single-request draft queue.",
+            default=ServerArgs.speculative_ssd_wait_ms,
+            help="SSD-only bounded wait for each request to publish a candidate, in milliseconds.",
         )
         parser.add_argument(
             "--speculative-eagle-topk",
@@ -2013,14 +2020,14 @@ class ServerArgs:
         # Check LoRA configuration
         self.check_lora_server_args()
 
-        if self.uses_external_draft():
-            self.check_external_draft_args()
+        if self.uses_standalone_draft():
+            self.check_standalone_draft_args()
 
         # Speculative overlap uses a fused linear-chain path or DFlash's
         # dedicated relay-backed draft/verify path.
         if (
             self.speculative_algorithm is not None
-            and not self.uses_external_draft()
+            and not self.uses_standalone_draft()
             and not self.disable_overlap_schedule
         ):
             supports_nextn_overlap = (
@@ -2102,13 +2109,16 @@ class ServerArgs:
             if self.grammar_backend not in (None, "none"):
                 raise ValueError("DFLASH does not support constrained decoding.")
 
-    def uses_external_draft(self) -> bool:
-        return self.speculative_algorithm == "STANDALONE" and (
-            self.speculative_draft_device_indexes is not None
-        )
+    def uses_standalone_draft(self) -> bool:
+        return self.speculative_algorithm == "STANDALONE"
 
-    def check_external_draft_args(self):
-        target = self.device_indexes or []
+    def uses_ssd_standalone(self) -> bool:
+        return self.uses_standalone_draft() and self.speculative_standalone_mode == "ssd"
+
+    def check_standalone_draft_args(self):
+        target = (
+            getattr(self, "standalone_target_device_indexes", None) or self.device_indexes or []
+        )
         draft = self.speculative_draft_device_indexes or []
         if len(set(target)) != self.tp_size or len(target) != self.tp_size:
             raise ValueError("STANDALONE requires --device-indexes with one index per TP device")
@@ -2116,6 +2126,8 @@ class ServerArgs:
             raise ValueError(
                 "STANDALONE requires a disjoint TP mesh in --speculative-draft-device-indexes"
             )
+        if self.speculative_standalone_mode not in ("serial", "ssd"):
+            raise ValueError("STANDALONE mode must be 'serial' or 'ssd'")
         if self.device != "tpu" or self.nnodes != 1 or self.dp_size != 1:
             raise ValueError("STANDALONE requires native single-host TPU and DP=1")
         if (
@@ -2137,10 +2149,12 @@ class ServerArgs:
             raise ValueError("STANDALONE requires device-resident KV cache")
         if not self.speculative_draft_model_path:
             raise ValueError("STANDALONE requires --speculative-draft-model-path")
-        if not 2 <= self.speculative_num_draft_tokens <= self.speculative_stream_buffer_tokens:
-            raise ValueError("STANDALONE requires a verify width >= 2 within the stream capacity")
-        if not 0 <= self.speculative_stream_wait_ms < float("inf"):
-            raise ValueError("STANDALONE requires a finite non-negative stream wait")
+        if not 2 <= self.speculative_num_draft_tokens <= self.speculative_standalone_buffer_tokens:
+            raise ValueError(
+                "STANDALONE requires a verify width >= 2 within the candidate capacity"
+            )
+        if not 0 <= self.speculative_ssd_wait_ms < float("inf"):
+            raise ValueError("STANDALONE requires a finite non-negative SSD wait")
 
     def check_lora_server_args(self):
         """Validate and normalize LoRA-related server arguments."""

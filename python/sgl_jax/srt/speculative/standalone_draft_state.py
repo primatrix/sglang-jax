@@ -1,6 +1,9 @@
-"""CPU state for greedy SSD outcome caches and asynchronous publication."""
+"""Draft-side request state for serial and SSD standalone modes."""
+
+from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 BranchKey = tuple[int, int]
@@ -40,7 +43,7 @@ class DraftNode:
     """KV is owned and mutated exclusively by the producer thread."""
 
     stream: DraftStream
-    source: "DraftNode | None" = None
+    source: DraftNode | None = None
     req_pool_idx: int | None = None
     processed: list[int] = field(default_factory=list)
     predictions: dict[int, tuple[int, ...]] = field(default_factory=dict)
@@ -50,11 +53,12 @@ class DraftNode:
 @dataclass
 class DraftRequest:
     active: DraftNode
+    round_id: int = 0
     branches: dict[BranchKey, DraftNode] = field(default_factory=dict)
     window: tuple[int, ...] | None = None
     pending_outcome: BranchKey | None = None
 
-    def plan(self, candidates: list[int]) -> None:
+    def plan(self, candidates: Sequence[int]) -> None:
         window = tuple(candidates)
         if self.window != window:
             self.branches.clear()
@@ -106,7 +110,7 @@ class DraftRequest:
         return [self.active, *self.branches.values()]
 
 
-def verify_greedy(candidates, predictions) -> tuple[list[int], int]:
+def verify_greedy(candidates: Sequence[int], predictions: Sequence[int]) -> tuple[list[int], int]:
     """Verify a window, including a target bonus when provided."""
     if len(predictions) not in (len(candidates), len(candidates) + 1):
         raise ValueError("Verification requires one prediction per candidate and optional bonus")

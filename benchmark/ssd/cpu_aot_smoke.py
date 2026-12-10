@@ -10,6 +10,7 @@ model/metadata interfaces and disjoint meshes, not TPU Pallas lowering.
 import argparse
 import copy
 import json
+import os
 import tempfile
 import threading
 from collections import Counter
@@ -26,19 +27,16 @@ from transformers import PreTrainedTokenizerFast, Qwen3Config
 
 from sgl_jax.srt.managers.tp_worker import ModelWorker
 from sgl_jax.srt.server_args import ServerArgs
-from sgl_jax.srt.speculative.external_stream_state import (
-    DraftNode,
-    DraftRequest,
-    DraftStream,
-)
-from sgl_jax.srt.speculative.external_stream_worker import (
-    ExternalStreamWorker,
+from sgl_jax.srt.speculative.standalone_draft_engine import (
+    SSDDraftEngine,
     _allocate,
     _draft_topk,
     _predict,
     _trim,
     _worker_batch,
 )
+from sgl_jax.srt.speculative.standalone_protocol import RequestKey
+from sgl_jax.srt.speculative.standalone_worker import StandaloneWorker, _TargetRequest
 from sgl_jax.srt.utils.mesh_utils import create_device_mesh
 
 
@@ -227,7 +225,8 @@ def persistent_reference(target, draft, template_req):
     req.sampling_params = copy.copy(req.sampling_params)
     req.sampling_params.max_new_tokens = 100
     rows = np.array(pool.alloc([req]))
-    harness = object.__new__(ExternalStreamWorker)
+    harness = object.__new__(StandaloneWorker)
+    harness.mode = "ssd"
     harness.target, harness.condition = target, threading.Condition()
     harness.stats, harness.requests = Counter(), {}
     harness.max_width, harness.draft_tokens, harness.capacity = 64, 3, 8
@@ -248,9 +247,11 @@ def persistent_reference(target, draft, template_req):
                     if i == forced:
                         token = (token + 1) % target.model_config.vocab_size
                 proposal.append(token)
-            state = DraftRequest(DraftNode(DraftStream(committed.copy(), 8)))
-            state.active.stream.candidates.extend(proposal)
+            state = _TargetRequest(
+                RequestKey("aot", req.rid, 1), committed.copy(), candidates=tuple(proposal)
+            )
             harness.requests = {req.rid: state}
+            harness.transport = SimpleNamespace(send=lambda _message: None)
             # Mirror the scheduler: reserve the newest anchor, which has no KV yet.
             assert target_length == len(committed) - 1
             assert (
@@ -312,6 +313,51 @@ def persistent_reference(target, draft, template_req):
     )
 
 
+def process_isolation_lifecycle(args, target, tokenizer, template_req, mode):
+    """Run one production Target/client round against a spawned Draft process."""
+    process_args = copy.copy(args)
+    process_args.speculative_standalone_mode = mode
+    process_args.speculative_ssd_wait_ms = 5000
+    worker = StandaloneWorker(process_args, target, tokenizer)
+    pool, allocator = target.get_memory_pool()
+    req = copy.copy(template_req)
+    req.rid = f"process-{mode}"
+    req.output_ids = []
+    req.req_pool_idx = None
+    rows = np.array(pool.alloc([req]))
+    _allocate(pool, allocator, rows, np.array([0]), np.array([1]))
+    info = SimpleNamespace(
+        reqs=[req],
+        input_ids=np.array([10]),
+        seq_lens=np.array([1]),
+        seq_lens_sum=1,
+        req_pool_indices=rows,
+    )
+    batch = SimpleNamespace(reqs_info=[info])
+    try:
+        worker.open(req)
+        verified = worker.verify(batch)
+        assert verified is not None
+        _, outputs, accepted, widths, _ = verified
+        req.output_ids.extend(outputs[0])
+        worker.finish_verify(batch, 0, len(outputs[0]), accepted[0], widths[0], outputs[0])
+        worker.commit(req, 0)
+        state = worker.snapshot()
+        assert state["draft_pid"] != os.getpid()
+        return dict(
+            mode=mode,
+            draft_pid=state["draft_pid"],
+            process_isolated=True,
+            accepted=accepted[0],
+            outputs=outputs[0],
+            draft=state["draft"],
+        )
+    finally:
+        worker.close()
+        _trim(pool, allocator, req.req_pool_idx, 0, int(info.seq_lens[0]))
+        pool.free(req)
+
+
 def run(directory):
     assert jax.default_backend() == "cpu" and len(jax.devices()) == 8
     directory.mkdir(parents=True, exist_ok=True)
@@ -355,9 +401,15 @@ def run(directory):
         with jax.set_mesh(target_mesh):
             target = ModelWorker(args, target_mesh)
         external_args = copy.copy(args)
+        external_args.speculative_standalone_mode = "ssd"
         external_args.speculative_draft_device_indexes = [6, 7]
         external_args.speculative_draft_model_path = model_dir
-        external = ExternalStreamWorker(external_args, target, tokenizer)
+        external = SSDDraftEngine(
+            external_args,
+            tokenizer.get_vocab(),
+            target.model_config.hf_config.architectures,
+            target.model_config.vocab_size,
+        )
         try:
             target_cases = compile_shapes(target, 1)
             draft_cases = compile_shapes(external.draft, 2)
@@ -398,7 +450,7 @@ def run(directory):
                 seqlen=1,
                 req_pool_idx=None,
             )
-            external.open(req)
+            external.open(req.rid, req.origin_input_ids)
             with external.condition:
                 assert external.condition.wait_for(
                     lambda: external.stats["draft_failures"]
@@ -423,17 +475,99 @@ def run(directory):
                 req_pool_indices=rows,
             )
             batch = SimpleNamespace(reqs_info=[info])
-            _, outputs, accepted, widths, _ = external.verify(batch)
+            verifier = object.__new__(StandaloneWorker)
+            verifier.mode = "ssd"
+            verifier.target = target
+            verifier.condition = threading.Condition()
+            verifier.stats = Counter()
+            verifier.draft_tokens = 3
+            verifier.wait_seconds = 0
+            verifier.max_width = 64
+            verifier.verify_buckets = [1, 2, 4, 8, 16, 32, 64]
+            verifier.eligible = lambda _req: True
+            verifier.transport = SimpleNamespace(send=lambda _message: None)
+            verifier.requests = {
+                req.rid: _TargetRequest(
+                    RequestKey("aot", req.rid, 1),
+                    req.origin_input_ids.copy(),
+                    candidates=tuple(external.requests[req.rid].active.stream.candidates),
+                )
+            }
+            _, outputs, accepted, widths, _ = verifier.verify(batch)
             req.output_ids.extend(outputs[0])
-            external.finish_verify(batch, 0, len(outputs[0]), accepted[0], widths[0], outputs[0])
-            external.commit(req, 0)
+            verifier.finish_verify(batch, 0, len(outputs[0]), accepted[0], widths[0], outputs[0])
+            external.commit(req.rid, 0, outputs[0], accepted[0], outputs[0][accepted[0]])
             assert external.stats["branch_ready_hits"] == 1
-            external.discard(req)
+            external.discard(req.rid)
         finally:
             external.close()
+        ssd_stats = external.snapshot()
+        _trim(pool, allocator, req.req_pool_idx, 0, int(info.seq_lens[0]))
+        pool.free(req)
         assert not external.draft_kv.references
         assert external.stats["draft_prepared_reused"] > 0
+
+        # Reuse the loaded dual-mesh worker for one synchronous standalone round.
+        external.mode = "serial"
+        serial_req = copy.copy(req)
+        serial_req.rid = "serial-aot"
+        serial_req.output_ids = []
+        serial_req.req_pool_idx = None
+        external.open(serial_req.rid, serial_req.origin_input_ids)
+        serial_rows = np.array(pool.alloc([serial_req]))
+        _allocate(pool, allocator, serial_rows, np.array([0]), np.array([1]))
+        serial_info = SimpleNamespace(
+            reqs=[serial_req],
+            input_ids=np.array([10]),
+            seq_lens=np.array([1]),
+            seq_lens_sum=1,
+            req_pool_indices=serial_rows,
+        )
+        serial_batch = SimpleNamespace(reqs_info=[serial_info])
+        serial_candidates, _ = external.generate(serial_req.rid, 0, 3)
+        verifier.mode = "serial"
+        verifier.requests = {
+            serial_req.rid: _TargetRequest(
+                RequestKey("aot", serial_req.rid, 1),
+                serial_req.origin_input_ids.copy(),
+                candidates=serial_candidates,
+                candidate_complete=True,
+                generate_requested=True,
+            )
+        }
+        _, serial_outputs, serial_accepted, serial_widths, _ = verifier.verify(serial_batch)
+        assert serial_outputs[0] == outputs[0]
+        assert serial_accepted[0] == accepted[0]
+        serial_req.output_ids.extend(serial_outputs[0])
+        verifier.finish_verify(
+            serial_batch,
+            0,
+            len(serial_outputs[0]),
+            serial_accepted[0],
+            serial_widths[0],
+            serial_outputs[0],
+        )
+        external.commit(
+            serial_req.rid,
+            0,
+            serial_outputs[0],
+            serial_accepted[0],
+            serial_outputs[0][serial_accepted[0]],
+        )
+        external.discard(serial_req.rid)
+        _trim(pool, allocator, serial_req.req_pool_idx, 0, int(serial_info.seq_lens[0]))
+        pool.free(serial_req)
+        assert not external.draft_kv.references
+        serial_lifecycle = dict(
+            accepted=serial_accepted[0],
+            outputs=serial_outputs[0],
+            mode=external.snapshot()["mode"],
+        )
         persistent = persistent_reference(target, external.draft, req)
+        process_lifecycles = {
+            mode: process_isolation_lifecycle(external_args, target, tokenizer, req, mode)
+            for mode in ("serial", "ssd")
+        }
         report = dict(
             backend="cpu",
             target_tp=4,
@@ -444,8 +578,10 @@ def run(directory):
             draft_small_bucket_cases=small_bucket_cases,
             selection_cases=selection_cases,
             standalone_reference=standalone_reference,
+            serial_lifecycle=serial_lifecycle,
             persistent_reference=persistent,
-            stats=external.snapshot(),
+            process_lifecycles=process_lifecycles,
+            stats=ssd_stats,
             target_aot_executables=dump_executables(target, directory, "target"),
             draft_aot_executables=dump_executables(external.draft, directory, "draft"),
             limitation="Reduced Qwen3 dummy weights and native attention; TPU kernels unverified.",

@@ -1,12 +1,16 @@
-"""Greedy drafting and verification on two disjoint native TPU meshes."""
+"""Draft model execution and SSD branch advancement in the Draft process."""
+
+from __future__ import annotations
 
 import copy
 import logging
 import threading
 from collections import Counter
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from itertools import islice
+from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
@@ -14,25 +18,34 @@ import numpy as np
 from jax.sharding import PartitionSpec as P
 
 from sgl_jax.srt.hf_transformers_utils import get_tokenizer
-from sgl_jax.srt.managers.schedule_batch import ModelWorkerBatch, acc_global_bid
+from sgl_jax.srt.managers.schedule_batch import ModelWorkerBatch
 from sgl_jax.srt.managers.tp_worker import ModelWorker
 from sgl_jax.srt.model_executor.forward_batch_info import CaptureHiddenMode, ForwardMode
-from sgl_jax.srt.speculative.external_stream_kv import DraftKV
-from sgl_jax.srt.speculative.external_stream_state import (
+from sgl_jax.srt.speculative.standalone_draft_kv import DraftKV
+from sgl_jax.srt.speculative.standalone_draft_state import (
     DraftNode,
     DraftRequest,
     DraftStream,
     first_released_slot,
-    ngram_proposals,
-    verify_greedy,
 )
 from sgl_jax.srt.utils.common_utils import pad_to_bucket
 from sgl_jax.srt.utils.mesh_utils import create_device_mesh
 
+if TYPE_CHECKING:
+    from sgl_jax.srt.server_args import ServerArgs
+
 logger = logging.getLogger(__name__)
 
+type RequestKey = Hashable
+type DraftSelection = tuple[RequestKey, DraftRequest, DraftNode, int, int]
+type PublishCallback = Callable[[Any, int, Sequence[int], bool, bool], None]
 
-def _pad(values, size, fill=0):
+
+def _pad(
+    values: Sequence[int] | np.ndarray,
+    size: int,
+    fill: int = 0,
+) -> np.ndarray:
     result = np.full(size, fill, dtype=np.int32)
     result[: len(values)] = values
     return result
@@ -100,7 +113,8 @@ def _worker_batch(worker, bid, rows, starts, tokens, slots, *, decode=False, ver
         seq_lens=_pad(ends, batch_size),
         out_cache_loc=_pad(slots, num_tokens, -1),
         req_pool_indices=_pad(rows, batch_size),
-        sampling_info=None,
+        # Draft and verify forwards request logits directly and skip sampling.
+        sampling_info=None,  # type: ignore[arg-type]
         positions=_pad(
             np.concatenate(
                 [np.arange(start, end) for start, end in zip(starts, ends, strict=True)]
@@ -167,63 +181,71 @@ def _predict(worker, batch, top_k=1):
 
 @dataclass
 class _PreparedDraft:
-    selected: list
+    selected: list[DraftSelection]
     work: ModelWorkerBatch
     starts: np.ndarray
 
     @property
-    def nodes(self):
+    def nodes(self) -> list[DraftNode]:
         return [item[2] for item in self.selected]
 
-    def cancel(self, kv):
+    def cancel(self, kv: DraftKV) -> None:
         kv.cancel(self.nodes, self.starts, np.ones(len(self.selected), dtype=np.int32))
 
-    def matches(self, selected):
+    def matches(self, selected: Sequence[DraftSelection]) -> bool:
         return len(self.selected) == len(selected) and all(
             old[0] == new[0] and old[1] is new[1] and old[2] is new[2] and old[3:] == new[3:]
             for old, new in zip(self.selected, selected, strict=True)
         )
 
 
-class ExternalStreamWorker:
-    def __init__(self, args, target, tokenizer):
-        self.target = target
-        self.capacity = args.speculative_stream_buffer_tokens
+class _DraftEngine:
+    mode: str
+
+    def __init__(
+        self,
+        args: ServerArgs,
+        target_vocab: Mapping[str, int],
+        target_architectures: Sequence[str],
+        target_vocab_size: int,
+        publish: PublishCallback | None = None,
+    ) -> None:
+        self.capacity = args.speculative_standalone_buffer_tokens
         self.draft_tokens = args.speculative_num_draft_tokens - 1
-        self.wait_seconds = args.speculative_stream_wait_ms / 1000
-        target_token_buckets, _, _ = target.get_precompile_paddings()
-        self.max_width = target_token_buckets[-1]
-        self.verify_buckets = sorted(
-            {1 << power for power in range(self.max_width.bit_length())} | {self.max_width}
-        )
-        self.requests: dict[str, DraftRequest] = {}
-        self.stats = Counter()
+        self.requests: dict[RequestKey, DraftRequest] = {}
+        self.stats: Counter[str] = Counter()
         self.condition = threading.Condition()
         self.stopping = False
+        self.publish = publish or (lambda *_args: None)
+
+        draft_device_indexes = args.speculative_draft_device_indexes
+        if not draft_device_indexes:
+            raise ValueError("STANDALONE requires Draft device indexes")
+        draft_model_path = args.speculative_draft_model_path
+        if not draft_model_path:
+            raise ValueError("STANDALONE requires a Draft model path")
 
         mesh = create_device_mesh(
-            [1, len(args.speculative_draft_device_indexes)],
+            [1, len(draft_device_indexes)],
             [1, 1],
-            device_indexes=args.speculative_draft_device_indexes,
+            device_indexes=draft_device_indexes,
         )
-        if set(mesh.devices.flat) & set(target.mesh.devices.flat):
-            raise ValueError("STANDALONE requires disjoint target and draft devices")
-        if target.model_config.hf_config.architectures != ["Qwen3ForCausalLM"]:
+        if list(target_architectures) != ["Qwen3ForCausalLM"]:
             raise ValueError("STANDALONE currently supports Qwen3ForCausalLM")
-        draft_tokenizer = get_tokenizer(
-            args.speculative_draft_model_path,
+        draft_tokenizer: Any = get_tokenizer(
+            draft_model_path,
             tokenizer_revision=args.speculative_draft_model_revision,
             trust_remote_code=args.trust_remote_code,
             tokenizer_backend=args.tokenizer_backend,
         )
-        if tokenizer.get_vocab() != draft_tokenizer.get_vocab():
+        if target_vocab != draft_tokenizer.get_vocab():
             raise ValueError("STANDALONE requires the same target and draft token-ID mapping")
 
         draft_args = copy.copy(args)
-        draft_args.model_path = args.speculative_draft_model_path
+        draft_args.model_path = draft_model_path
         draft_args.revision = args.speculative_draft_model_revision
-        draft_args.device_indexes = args.speculative_draft_device_indexes
-        draft_args.tp_size = len(args.speculative_draft_device_indexes)
+        draft_args.device_indexes = draft_device_indexes
+        draft_args.tp_size = len(draft_device_indexes)
         draft_args.max_running_requests = (args.max_running_requests or 32) * (
             self.draft_tokens + 2
         )
@@ -234,7 +256,7 @@ class ExternalStreamWorker:
             self.draft = ModelWorker(draft_args, mesh)
         if (
             self.draft.model_config.hf_config.architectures != ["Qwen3ForCausalLM"]
-            or self.draft.model_config.vocab_size != target.model_config.vocab_size
+            or self.draft.model_config.vocab_size != target_vocab_size
         ):
             raise ValueError("STANDALONE requires a Qwen3 draft with the target vocabulary size")
         self.draft_pool, self.draft_allocator = self.draft.get_memory_pool()
@@ -245,89 +267,184 @@ class ExternalStreamWorker:
         self.prefill_chunk = min(256, token_buckets[-1])
         logger.info(
             "STANDALONE target devices=%s, draft devices=%s",
-            list(target.mesh.devices.flat),
+            sorted(args.device_indexes or []),
             list(mesh.devices.flat),
         )
-        self.producer = threading.Thread(target=self._produce, name="external-draft", daemon=True)
-        self.producer.start()
+        self.producer = None
+        if self.mode == "ssd":
+            self.producer = threading.Thread(
+                target=self._produce,
+                name="standalone-draft-producer",
+                daemon=True,
+            )
+            self.producer.start()
+        logger.info("STANDALONE draft mode=%s", self.mode)
 
-    @staticmethod
-    def eligible(req):
-        params = req.sampling_params
-        return (
-            params.top_k == 1
-            and params.min_new_tokens == 0
-            and params.frequency_penalty == params.presence_penalty == 0
-            and params.repetition_penalty == 1
-            and not params.logit_bias
-            and req.grammar is None
-            and not req.return_logprob
-            and not req.return_output_logprob_only
-            and not req.return_hidden_states
-            and not req.return_routed_experts
-            and req.to_finish is None
-        )
-
-    def open(self, req):
-        if self.eligible(req):
-            with self.condition:
-                if req.rid not in self.requests:
-                    prefix = list(req.origin_input_ids) + req.output_ids
-                    self.requests[req.rid] = DraftRequest(
-                        DraftNode(DraftStream(prefix, self.capacity))
-                    )
-                    self.condition.notify_all()
-
-    def commit(self, req, previous_output_len):
+    def open(self, request_key: RequestKey, prefix: Sequence[int]) -> None:
         with self.condition:
-            state = self.requests.get(req.rid)
+            if request_key not in self.requests:
+                self.requests[request_key] = DraftRequest(
+                    DraftNode(DraftStream(list(prefix), self.capacity))
+                )
+                self.condition.notify_all()
+
+    def plan(
+        self,
+        request_key: RequestKey,
+        round_id: int,
+        candidates: Sequence[int],
+    ) -> None:
+        with self.condition:
+            state = self.requests.get(request_key)
+            if state is None or state.round_id != round_id:
+                return
+            if candidates and not state.active.stream.candidates:
+                state.active.stream.candidates.extend(candidates)
+            state.plan(list(candidates))
+            self.stats["branches_created"] += state.prepare_branches(self.capacity)
+            self.condition.notify_all()
+
+    def generate(
+        self,
+        request_key: RequestKey,
+        round_id: int,
+        count: int,
+    ) -> tuple[tuple[int, ...], bool]:
+        with self.condition:
+            state = self.requests.get(request_key)
+            if state is None or state.round_id != round_id:
+                return (), True
+            self._serial_generate(state, max(0, count - state.active.stream.ahead))
+            return tuple(islice(state.active.stream.candidates, count)), state.active.failed
+
+    def commit(
+        self,
+        request_key: RequestKey,
+        round_id: int,
+        tokens: Sequence[int],
+        accepted_length: int | None = None,
+        recovery_token: int | None = None,
+        finished: bool = False,
+    ) -> None:
+        with self.condition:
+            state = self.requests.get(request_key)
             if state is None:
                 return
-            if req.finished():
-                del self.requests[req.rid]
+            if state.round_id != round_id:
+                self.stats["stale_outcomes"] += 1
+                return
+            if accepted_length is not None and recovery_token is not None:
+                state.pending_outcome = (accepted_length, recovery_token)
+            tokens = list(tokens)
+            if self.mode == "serial":
+                accepted = state.pending_outcome[0] if state.pending_outcome is not None else 0
+                keep = len(state.active.stream.committed) + accepted
+                self.draft_kv.truncate(state.active, keep)
+                state.active.stream.commit(tokens)
+                state.window = None
+                state.pending_outcome = None
+                self.stats["serial_commits"] += 1
+                if finished:
+                    self.draft_kv.free(state.active)
+                    del self.requests[request_key]
+                else:
+                    state.round_id += 1
+                return
+            if finished:
+                del self.requests[request_key]
             else:
-                self.stats[state.commit(req.output_ids[previous_output_len:])] += 1
+                self.stats[state.commit(tokens)] += 1
+                state.round_id += 1
             self.condition.notify_all()
 
-    def discard(self, req):
+    def discard(self, request_key: RequestKey) -> None:
         with self.condition:
-            self.requests.pop(req.rid, None)
+            state = self.requests.pop(request_key, None)
+            if self.mode == "serial" and state is not None:
+                self.draft_kv.free(state.active)
             self.condition.notify_all()
 
-    def close(self):
+    def close(self) -> None:
         with self.condition:
             self.stopping = True
+            if self.mode == "serial":
+                for state in self.requests.values():
+                    self.draft_kv.free(state.active)
+                self.requests.clear()
             self.condition.notify_all()
-        self.producer.join()
+        if self.producer is not None:
+            self.producer.join()
 
-    def _live_nodes(self):
-        live = set()
+    def _serial_generate(self, state: DraftRequest, count: int) -> None:
+        """Synchronously extend the active standalone Draft stream."""
+        node = state.active
+        for _ in range(count):
+            prefix = node.stream.committed + list(node.stream.candidates)
+            position = len(prefix)
+            if position >= self.draft.max_req_len:
+                break
+            if not self.draft_kv.initialize(node):
+                self.stats["draft_row_pressure"] += 1
+                break
+            start = len(node.processed)
+            if start >= position:
+                break
+            inputs = [prefix[start:position]]
+            slots = self.draft_kv.reserve([node], [len(inputs[0])])
+            if slots is None:
+                self.stats["draft_row_pressure"] += 1
+                break
+            try:
+                work = _worker_batch(
+                    self.draft,
+                    0,
+                    np.array([node.req_pool_idx], dtype=np.int32),
+                    np.array([start], dtype=np.int32),
+                    inputs,
+                    slots,
+                    decode=len(inputs[0]) == 1,
+                )
+                prediction, _ = _predict(self.draft, work)
+            except Exception:
+                self.draft_kv.cancel([node], np.array([start]), [len(inputs[0])])
+                raise
+            node.processed.extend(inputs[0])
+            token = int(prediction[0])
+            node.predictions[position] = (token,)
+            node.stream.candidates.append(token)
+            self.stats["draft_published"] += 1
+            self.stats["draft_forwards"] += 1
+            self.stats["draft_rows"] += 1
+
+    def _live_nodes(self) -> set[DraftNode]:
+        live: set[DraftNode] = set()
         for state in self.requests.values():
             for node in state.nodes():
-                while node is not None and node not in live:
-                    live.add(node)
-                    node = node.source
+                ancestor: DraftNode | None = node
+                while ancestor is not None and ancestor not in live:
+                    live.add(ancestor)
+                    ancestor = ancestor.source
         return live
 
-    def _prepare_next_decode(self, selected):
+    def _prepare_next_decode(self, selected: Sequence[DraftSelection]) -> _PreparedDraft | None:
         """Prepare only rows whose next input is the pending forward's prediction."""
         continuation = []
         with self.condition:
-            for rid, state, node, end, position in selected:
+            for request_key, state, node, end, position in selected:
                 limit = (
                     len(state.window) + 1
                     if node is state.active and state.window is not None
                     else self.draft_tokens + 1
                 )
                 if (
-                    self.requests.get(rid) is state
+                    self.requests.get(request_key) is state
                     and node in state.nodes()
                     and end == position
                     and position == len(node.stream.committed) + node.stream.ahead
                     and node.stream.ahead + 1 < limit
                     and end < self.draft.max_req_len
                 ):
-                    continuation.append((rid, state, node, end + 1, position + 1))
+                    continuation.append((request_key, state, node, end + 1, position + 1))
         if not continuation:
             return None
         nodes = [item[2] for item in continuation]
@@ -351,9 +468,9 @@ class ExternalStreamWorker:
             raise
         return _PreparedDraft(continuation, work, starts)
 
-    def _produce(self):
-        owned = set()
-        prepared = None
+    def _produce(self) -> None:
+        owned: set[DraftNode] = set()
+        prepared: _PreparedDraft | None = None
         while True:
             with self.condition:
                 if self.stopping:
@@ -376,9 +493,10 @@ class ExternalStreamWorker:
                 for node in owned - live:
                     self.draft_kv.free(node)
                 owned.intersection_update(live)
-                selected, inputs = [], []
+                selected: list[DraftSelection] = []
+                inputs: list[list[int]] = []
                 budget = self.draft_token_limit
-                for rid, state in list(self.requests.items()):
+                for request_key, state in list(self.requests.items()):
                     # Advance every ready branch at the same autoregressive depth.
                     # The active chain also predicts the all-accepted bonus.
                     for node in state.nodes():
@@ -417,10 +535,10 @@ class ExternalStreamWorker:
                                 )
                             )
                         )
-                        selected.append((rid, state, node, end, position))
+                        selected.append((request_key, state, node, end, position))
                         budget -= end - start
-                for rid in dict.fromkeys(item[0] for item in selected):
-                    self.requests[rid] = self.requests.pop(rid)
+                for request_key in dict.fromkeys(item[0] for item in selected):
+                    self.requests[request_key] = self.requests.pop(request_key)
                 if prepared is not None and not prepared.matches(selected):
                     prepared.cancel(self.draft_kv)
                     prepared = None
@@ -474,11 +592,19 @@ class ExternalStreamWorker:
                         node.failed = True
                     self.stats["draft_failures"] += 1
                     self.condition.notify_all()
+                    failed = [
+                        (request_key, state.round_id)
+                        for request_key, state, node, _end, _position in selected
+                        if self.requests.get(request_key) is state and node is state.active
+                    ]
+                for request_key, round_id in failed:
+                    self.publish(request_key, round_id, (), False, True)
                 continue
 
+            publications = []
             with self.condition:
-                for (rid, state, node, end, position), ranked in zip(selected, predictions):
-                    current = self.requests.get(rid)
+                for (request_key, state, node, end, position), ranked in zip(selected, predictions):
+                    current = self.requests.get(request_key)
                     if current is not state or node not in state.nodes():
                         self.stats["draft_discarded"] += 1
                         continue
@@ -486,123 +612,42 @@ class ExternalStreamWorker:
                     if end == position:
                         if node.stream.publish(0, position, int(ranked[0])):
                             self.stats["draft_published"] += 1
+                            if node is state.active:
+                                publications.append(
+                                    (
+                                        request_key,
+                                        state.round_id,
+                                        tuple(
+                                            islice(
+                                                node.stream.candidates,
+                                                self.draft_tokens,
+                                            )
+                                        ),
+                                    )
+                                )
                         else:
                             self.stats["draft_discarded"] += 1
                 self.stats["draft_forwards"] += 1
                 self.stats["draft_rows"] += len(nodes)
                 self.condition.notify_all()
+            for request_key, round_id, candidates in publications:
+                self.publish(request_key, round_id, candidates, False, False)
 
-    def verify(self, batch):
-        info = batch.reqs_info[0]
-        reqs = info.reqs
-        if not reqs or len(reqs) > self.max_width or any(not self.eligible(req) for req in reqs):
-            return None
-        with self.condition:
-            states = [self.requests.get(req.rid) for req in reqs]
-            if len(states) == 1 and states[0] is not None and self.wait_seconds > 0:
-                state = states[0]
-                self.condition.wait_for(
-                    lambda: state.active.failed or bool(state.active.stream.candidates),
-                    timeout=self.wait_seconds,
-                )
-            budget = self.max_width - len(reqs)
-            candidates = []
-            for req, state in zip(reqs, states, strict=True):
-                remaining = req.sampling_params.max_new_tokens - len(req.output_ids)
-                limit = max(
-                    0,
-                    min(
-                        self.draft_tokens,
-                        remaining - 1,
-                        budget,
-                        self.target.max_req_len - req.seqlen,
-                    ),
-                )
-                ready = list(islice(state.active.stream.candidates, limit)) if state else []
-                if state is not None:
-                    if not ready and limit:
-                        ready = ngram_proposals(state.active.stream.committed, limit)
-                        if ready and not state.active.failed:
-                            state.active.stream.candidates.extend(ready)
-                        self.stats["ngram_candidates"] += len(ready)
-                    state.plan(ready)
-                    self.stats["branches_created"] += state.prepare_branches(self.capacity)
-                candidates.append(ready)
-                budget -= len(ready)
-            self.condition.notify_all()
-            if not any(candidates):
-                self.stats["target_only_steps"] += 1
-                return None
-
-        # [anchor, d1, ..., dK] produces K candidate predictions plus a bonus.
-        widths = np.array([len(ids) + 1 for ids in candidates], dtype=np.int32)
-        rows = info.req_pool_indices
-        pool, allocator = self.target.get_memory_pool()
-        starts = info.seq_lens.copy()
-        if _allocate(pool, allocator, rows, starts, widths - 1) is None:
-            with self.condition:
-                self.stats["target_kv_fallbacks"] += 1
-            return None
-        inputs = [
-            [int(anchor), *ids] for anchor, ids in zip(info.input_ids, candidates, strict=True)
-        ]
-        slots = np.concatenate(
-            [
-                pool.req_to_token[row, start - 1 : start + width - 1]
-                for row, start, width in zip(rows, starts, widths, strict=True)
-            ]
-        )
-        decode = bool(np.all(widths == 1))
-        work = _worker_batch(
-            self.target,
-            acc_global_bid(),
-            rows,
-            starts - 1,
-            inputs,
-            slots,
-            decode=decode,
-            verify_buckets=self.verify_buckets,
-        )
-        with jax.profiler.TraceAnnotation("ssd_target_verify"):
-            predictions, misses = _predict(self.target, work)
-
-        offset = 0
-        outputs, accepted = [], []
-        for ids, width in zip(candidates, widths, strict=True):
-            selected = predictions[offset : offset + width]
-            tokens, count = verify_greedy(ids, selected) if ids else ([int(selected[0])], 0)
-            outputs.append(tokens)
-            accepted.append(count)
-            offset += width
-        with self.condition:
-            self.stats["verify_steps"] += 1
-            self.stats["verified_candidates"] += sum(map(len, candidates))
-        return work.bid, outputs, accepted, widths, misses
-
-    def finish_verify(
-        self, batch, index, committed_count, accepted_count, width, output_tokens=None
-    ):
-        info = batch.reqs_info[0]
-        req = info.reqs[index]
-        start = int(info.seq_lens[index])
-        keep = start + committed_count - 1
-        pool, allocator = self.target.get_memory_pool()
-        _trim(pool, allocator, req.req_pool_idx, keep, start + width - 1)
-        info.seq_lens[index] = keep
-        info.seq_lens_sum += committed_count - 1
-        req.kv_committed_len = req.kv_allocated_len = keep
-        with self.condition:
-            state = self.requests.get(req.rid)
-            if state is not None and output_tokens is not None and committed_count > accepted_count:
-                state.pending_outcome = (accepted_count, int(output_tokens[accepted_count]))
-            self.stats["accepted_candidates"] += min(committed_count, accepted_count)
-
-    def snapshot(self):
+    def snapshot(self) -> dict[str, Any]:
         with self.condition:
             return {
+                "mode": self.mode,
                 **self.stats,
                 "active_requests": len(self.requests),
                 "queued_candidates": sum(
                     state.active.stream.ahead for state in self.requests.values()
                 ),
             }
+
+
+class SerialDraftEngine(_DraftEngine):
+    mode = "serial"
+
+
+class SSDDraftEngine(_DraftEngine):
+    mode = "ssd"

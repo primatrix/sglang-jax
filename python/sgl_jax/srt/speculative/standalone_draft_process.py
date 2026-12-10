@@ -1,0 +1,150 @@
+"""Draft process entry point for standalone speculative decoding."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+from sgl_jax.srt.speculative.standalone_devices import isolate_draft_devices
+from sgl_jax.srt.speculative.standalone_protocol import (
+    CandidateMessage,
+    DiscardRequest,
+    ErrorMessage,
+    GenerateRequest,
+    OpenRequest,
+    OutcomeMessage,
+    PlanRequest,
+    ReadyMessage,
+    RequestKey,
+    ShutdownRequest,
+    SnapshotMessage,
+    SnapshotRequest,
+    StoppedMessage,
+)
+from sgl_jax.utils import get_exception_traceback
+
+if TYPE_CHECKING:
+    from sgl_jax.srt.server_args import ServerArgs
+
+
+def run_standalone_draft_process(
+    args: ServerArgs,
+    target_vocab: Mapping[str, int],
+    target_architectures: Sequence[str],
+    target_vocab_size: int,
+    commands: Any,
+    events: Any,
+) -> None:
+    """Own the Draft model and all Draft request/KV state."""
+
+    keys: dict[tuple[str, str], RequestKey] = {}
+
+    def publish(
+        key: RequestKey,
+        round_id: int,
+        candidates: Sequence[int],
+        complete: bool,
+        failed: bool,
+    ) -> None:
+        identity = (key.client_id, key.rid)
+        if keys.get(identity) == key:
+            events.put(
+                CandidateMessage(
+                    key=key,
+                    round_id=round_id,
+                    candidates=tuple(candidates),
+                    complete=complete,
+                    failed=failed,
+                )
+            )
+
+    engine = None
+    try:
+        args = isolate_draft_devices(args)
+        # Import after TPU visibility is process-local and before PJRT starts.
+        from sgl_jax.srt.speculative.standalone_draft_engine import (
+            SerialDraftEngine,
+            SSDDraftEngine,
+        )
+
+        engine_cls = (
+            SSDDraftEngine if args.speculative_standalone_mode == "ssd" else SerialDraftEngine
+        )
+        engine = engine_cls(
+            args,
+            target_vocab,
+            target_architectures,
+            target_vocab_size,
+            publish=publish,
+        )
+        events.put(ReadyMessage(engine.mode, os.getpid()))
+
+        while True:
+            command = commands.get()
+            try:
+                if isinstance(command, ShutdownRequest):
+                    break
+                if isinstance(command, OpenRequest):
+                    identity = (command.key.client_id, command.key.rid)
+                    previous = keys.get(identity)
+                    if previous is not None and previous != command.key:
+                        engine.discard(previous)
+                    keys[identity] = command.key
+                    engine.open(command.key, command.prefix)
+                elif isinstance(command, GenerateRequest):
+                    identity = (command.key.client_id, command.key.rid)
+                    if keys.get(identity) != command.key:
+                        continue
+                    candidates, failed = engine.generate(
+                        command.key, command.round_id, command.count
+                    )
+                    publish(
+                        command.key,
+                        command.round_id,
+                        candidates,
+                        True,
+                        failed,
+                    )
+                elif isinstance(command, PlanRequest):
+                    identity = (command.key.client_id, command.key.rid)
+                    if keys.get(identity) == command.key:
+                        engine.plan(command.key, command.round_id, command.candidates)
+                elif isinstance(command, OutcomeMessage):
+                    identity = (command.key.client_id, command.key.rid)
+                    if keys.get(identity) != command.key:
+                        continue
+                    engine.commit(
+                        command.key,
+                        command.round_id,
+                        command.tokens,
+                        command.accepted_length,
+                        command.recovery_token,
+                        command.finished,
+                    )
+                    if command.finished:
+                        keys.pop(identity, None)
+                elif isinstance(command, DiscardRequest):
+                    identity = (command.key.client_id, command.key.rid)
+                    if keys.get(identity) == command.key:
+                        engine.discard(command.key)
+                        keys.pop(identity, None)
+                elif isinstance(command, SnapshotRequest):
+                    events.put(SnapshotMessage(command.ticket, engine.snapshot()))
+                else:
+                    raise TypeError(f"Unsupported Draft command: {type(command).__name__}")
+            except Exception:
+                events.put(
+                    ErrorMessage(
+                        operation=type(command).__name__,
+                        detail=get_exception_traceback(),
+                        key=getattr(command, "key", None),
+                        round_id=getattr(command, "round_id", None),
+                    )
+                )
+    except Exception:
+        events.put(ErrorMessage("startup", get_exception_traceback(), fatal=True))
+    finally:
+        if engine is not None:
+            engine.close()
+        events.put(StoppedMessage())

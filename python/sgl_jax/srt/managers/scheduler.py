@@ -169,7 +169,7 @@ class GenerationBatchResult:
 
     num_accepted_tokens: int | None = None
     accept_lens: np.ndarray | None = None
-    external_verify: tuple[list[int], np.ndarray] | None = None
+    standalone_verify: tuple[list[int], np.ndarray] | None = None
 
 
 def validate_dflash_request(req) -> str | None:
@@ -215,7 +215,7 @@ class Scheduler(
     A scheduler that manages a tensor parallel TPU worker, which managaes fixed multi TPU devices.
     """
 
-    external_stream = None
+    standalone_worker = None
 
     def __init__(
         self,
@@ -227,10 +227,10 @@ class Scheduler(
         stage_sub_dir: str | None = None,
         precompile_params: dict | None = None,
     ):
-        external_args = None
-        if server_args.uses_external_draft():
-            server_args.check_external_draft_args()
-            external_args = server_args
+        standalone_args = None
+        if server_args.uses_standalone_draft():
+            server_args.check_standalone_draft_args()
+            standalone_args = server_args
             # Keep the scheduler's normal path. The target worker uses the
             # standalone marker only to reserve speculative KV headroom.
             server_args = copy.copy(server_args)
@@ -411,20 +411,20 @@ class Scheduler(
             self._pd_init_workers(server_args, model_class, precompile_params, TpWorkerClass)
         else:
             self.tp_worker = TpWorkerClass(
-                server_args=external_args or server_args,
+                server_args=standalone_args or server_args,
                 mesh=self.mesh,
                 model_class=model_class,
                 precompile_params=precompile_params,
             )
 
-        self.external_stream = None
-        if external_args is not None:
-            from sgl_jax.srt.speculative.external_stream_worker import (
-                ExternalStreamWorker,
+        self.standalone_worker = None
+        if standalone_args is not None:
+            from sgl_jax.srt.speculative.standalone_worker import (
+                create_standalone_worker,
             )
 
-            self.external_stream = ExternalStreamWorker(
-                external_args, self.tp_worker, self.tokenizer
+            self.standalone_worker = create_standalone_worker(
+                standalone_args, self.tp_worker, self.tokenizer
             )
 
         # launch draft worker
@@ -1375,9 +1375,9 @@ class Scheduler(
 
     def get_internal_state(self, recv_req: GetInternalStateReq):
         ret = dict(global_server_args_dict)
-        if self.external_stream is not None:
+        if self.standalone_worker is not None:
             ret["speculative_algorithm"] = "STANDALONE"
-            ret["external_stream"] = self.external_stream.snapshot()
+            ret["standalone"] = self.standalone_worker.snapshot()
         ret["last_gen_throughput"] = self.last_gen_throughput
         ret["avg_spec_accept_length"] = compute_avg_spec_accept_length(
             self.cum_spec_accept_length, self.cum_spec_accept_count
@@ -1626,8 +1626,8 @@ class Scheduler(
         return True, "", flushed_items
 
     def _add_request_to_queue(self, req: Req):
-        if req.is_retracted and self.external_stream is not None:
-            self.external_stream.discard(req)
+        if req.is_retracted and self.standalone_worker is not None:
+            self.standalone_worker.discard(req)
         req.queue_time_start = time.perf_counter()
         self.waiting_queue.append(req)
         if req.bootstrap_room is not None:
@@ -1636,9 +1636,9 @@ class Scheduler(
                 mark(req, "queue_entry")
 
     def _extend_requests_to_queue(self, reqs: list[Req], is_retracted: bool = False):
-        if is_retracted and self.external_stream is not None:
+        if is_retracted and self.standalone_worker is not None:
             for req in reqs:
-                self.external_stream.discard(req)
+                self.standalone_worker.discard(req)
         self.waiting_queue.extend(reqs)
 
     def check_memory(self):
@@ -2365,8 +2365,8 @@ class Scheduler(
 
             # Send abort responses so clients get an error instead of a hung connection
             for req in reqs_to_abort:
-                if self.external_stream is not None:
-                    self.external_stream.discard(req)
+                if self.standalone_worker is not None:
+                    self.standalone_worker.discard(req)
                 abort_out = AbortReq(rid=req.rid)
                 if self._comm_backend is not None:
                     self._comm_backend.send_pyobj(abort_out)
@@ -2446,12 +2446,12 @@ class Scheduler(
         # Whether to run the profiler
         self._profile_batch_predicate(batch)
 
-        if self.external_stream is not None:
+        if self.standalone_worker is not None:
             for req in batch.reqs_info[0].reqs or ():
                 if not req.finished() and not req.is_retracted and req.is_chunked == 0:
-                    self.external_stream.open(req)
+                    self.standalone_worker.open(req)
             if batch.forward_mode.is_decode():
-                verified = self.external_stream.verify(batch)
+                verified = self.standalone_worker.verify(batch)
                 if verified is not None:
                     bid, tokens, accepted, widths, misses = verified
                     return GenerationBatchResult(
@@ -2461,7 +2461,7 @@ class Scheduler(
                         extend_logprob_start_len_per_req=None,
                         bid=bid,
                         cache_miss_count=misses,
-                        external_verify=(accepted, widths),
+                        standalone_verify=(accepted, widths),
                     )
 
         # Run forward
@@ -2593,7 +2593,7 @@ class Scheduler(
     ):
         draft_reqs = (
             [(req, len(req.output_ids)) for req in batch.reqs_info[0].reqs or ()]
-            if self.external_stream is not None
+            if self.standalone_worker is not None
             else ()
         )
         if batch.forward_mode.is_decode():
@@ -2611,7 +2611,7 @@ class Scheduler(
         elif batch.forward_mode.is_dummy_first():
             self.set_next_batch_sampling_info_done(batch)
         for req, previous_output_len in draft_reqs:
-            self.external_stream.commit(req, previous_output_len)
+            self.standalone_worker.commit(req, previous_output_len)
 
     def set_next_batch_sampling_info_done(self, batch: ScheduleBatch):
         if batch.next_batch_sampling_info:
@@ -2806,8 +2806,8 @@ class Scheduler(
                 # Then we reuse all existing code to clean up the KV cache allocation.
                 logger.debug("Abort running request. rid=%s", req.rid)
                 req.to_finish = FINISH_ABORT()
-                if self.external_stream is not None:
-                    self.external_stream.discard(req)
+                if self.standalone_worker is not None:
+                    self.standalone_worker.discard(req)
 
         # Abort PD disaggregation queues
         prefill_q = self.disagg_prefill_queue
@@ -2967,6 +2967,10 @@ def run_scheduler_process(
     dp_rank: int | None,
     pipe_writer,
 ):
+    if server_args.uses_standalone_draft():
+        from sgl_jax.srt.speculative.standalone_devices import isolate_target_devices
+
+        isolate_target_devices(server_args)
     # Generate the prefix
     prefix = ""
     if server_args.nnodes > 1:
@@ -2982,6 +2986,7 @@ def run_scheduler_process(
     configure_logger(server_args, prefix=prefix)
 
     # Create a scheduler and run the event loop
+    scheduler = None
     try:
         scheduler = Scheduler(server_args, port_args)
         install_disaggregation_wiring(scheduler, server_args)
@@ -2999,6 +3004,9 @@ def run_scheduler_process(
         traceback = get_exception_traceback()
         logger.error("Scheduler hit an exception: %s", traceback)
         parent_process.send_signal(signal.SIGQUIT)
+    finally:
+        if scheduler is not None and scheduler.standalone_worker is not None:
+            scheduler.standalone_worker.close()
 
 
 def run_scheduler_loop_thread_after_create(
@@ -3008,6 +3016,12 @@ def run_scheduler_loop_thread_after_create(
     current_process = psutil.Process()
     # Create a scheduler and run the event loop
     try:
+        if server_args.uses_standalone_draft():
+            from sgl_jax.srt.speculative.standalone_devices import (
+                isolate_target_devices,
+            )
+
+            isolate_target_devices(server_args)
         scheduler = Scheduler(server_args, port_args)
         install_disaggregation_wiring(scheduler, server_args)
         scheduler_thread = threading.Thread(
@@ -3048,3 +3062,6 @@ def scheduler_loop_after_create(server_args, scheduler):
         traceback = get_exception_traceback()
         logger.error("Scheduler hit an exception: %s", traceback)
         current_process.send_signal(signal.SIGQUIT)
+    finally:
+        if scheduler.standalone_worker is not None:
+            scheduler.standalone_worker.close()

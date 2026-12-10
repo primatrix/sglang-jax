@@ -1,0 +1,109 @@
+"""Messages exchanged by standalone Target and Draft processes."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class RequestKey:
+    client_id: str
+    rid: str
+    generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class OpenRequest:
+    key: RequestKey
+    prefix: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class GenerateRequest:
+    key: RequestKey
+    round_id: int
+    count: int
+
+
+@dataclass(frozen=True, slots=True)
+class PlanRequest:
+    key: RequestKey
+    round_id: int
+    candidates: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OutcomeMessage:
+    key: RequestKey
+    round_id: int
+    tokens: tuple[int, ...]
+    accepted_length: int | None
+    recovery_token: int | None
+    finished: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DiscardRequest:
+    key: RequestKey
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotRequest:
+    ticket: int
+
+
+@dataclass(frozen=True, slots=True)
+class ShutdownRequest:
+    pass
+
+
+type DraftCommand = (
+    OpenRequest
+    | GenerateRequest
+    | PlanRequest
+    | OutcomeMessage
+    | DiscardRequest
+    | SnapshotRequest
+    | ShutdownRequest
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateMessage:
+    key: RequestKey
+    round_id: int
+    candidates: tuple[int, ...]
+    complete: bool = False
+    failed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ReadyMessage:
+    mode: str
+    pid: int
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotMessage:
+    ticket: int
+    values: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class ErrorMessage:
+    operation: str
+    detail: str
+    fatal: bool = False
+    key: RequestKey | None = None
+    round_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StoppedMessage:
+    pass
+
+
+type DraftEvent = (
+    CandidateMessage | ReadyMessage | SnapshotMessage | ErrorMessage | StoppedMessage
+)
