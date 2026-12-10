@@ -4,11 +4,13 @@ import copy
 import logging
 import threading
 from collections import Counter
+from functools import partial
 from itertools import islice
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.sharding import PartitionSpec as P
 
 from sgl_jax.srt.hf_transformers_utils import get_tokenizer
 from sgl_jax.srt.managers.schedule_batch import ModelWorkerBatch, acc_global_bid
@@ -122,6 +124,29 @@ def _worker_batch(worker, bid, rows, starts, tokens, slots, *, decode=False, ver
     )
 
 
+@partial(jax.jit, static_argnames=("mesh", "count"))
+def _draft_topk(logits, mesh, count):
+    """Exchange only local winners across vocabulary shards."""
+
+    # Both gathers give every TP rank identical values and global token IDs.
+    @partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=P("data", "tensor"),
+        out_specs=P("data", None),
+        check_vma=False,
+    )
+    def select(local_logits):
+        values, ids = jax.lax.top_k(local_logits, min(count, local_logits.shape[-1]))
+        ids += jax.lax.axis_index("tensor") * local_logits.shape[-1]
+        values = jax.lax.all_gather(values, "tensor", axis=1, tiled=True)
+        ids = jax.lax.all_gather(ids, "tensor", axis=1, tiled=True)
+        _, winners = jax.lax.top_k(values, count)
+        return jnp.take_along_axis(ids, winners, axis=1)
+
+    return select(logits)
+
+
 def _predict(worker, batch, top_k=1):
     with jax.set_mesh(worker.mesh):
         logits, _, misses = worker.forward_batch_generation(batch, skip_sample=True)
@@ -129,7 +154,7 @@ def _predict(worker, batch, top_k=1):
             ids = jnp.argmax(logits.next_token_logits, axis=-1)
         else:
             top_k = min(top_k, logits.next_token_logits.shape[-1])
-            ids = jax.lax.top_k(logits.next_token_logits, top_k)[1]
+            ids = _draft_topk(logits.next_token_logits, worker.mesh, top_k)
         ids = jax.device_get(ids)
     return np.asarray(ids), misses
 

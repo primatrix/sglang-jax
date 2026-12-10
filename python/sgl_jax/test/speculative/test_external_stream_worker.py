@@ -248,9 +248,10 @@ def test_failed_forward_kv_is_never_inherited():
     assert allocator.available_size() == 512
 
 
-def test_external_draft_allows_smaller_mesh_and_checks_verify_width():
+def test_external_draft_allows_smaller_mesh_and_checks_verify_width(monkeypatch):
     from sgl_jax.srt.server_args import ServerArgs
 
+    monkeypatch.delenv("JAX_PLATFORMS", raising=False)
     args = ServerArgs(
         model_path="target",
         tp_size=4,
@@ -271,3 +272,27 @@ def test_external_draft_allows_smaller_mesh_and_checks_verify_width():
     args.speculative_num_draft_tokens = 1
     with pytest.raises(ValueError, match="verify width"):
         args.check_external_draft_args()
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_draft_topk_matches_global_ranking_across_vocab_shards(tp_size):
+    import jax
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    if len(jax.devices()) < tp_size:
+        pytest.skip("Run with JAX_NUM_CPU_DEVICES=8 for sharded top-k coverage")
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:tp_size]).reshape(1, tp_size),
+        ("data", "tensor"),
+        axis_types=(jax.sharding.AxisType.Explicit,) * 2,
+    )
+    # Ties across shards must prefer smaller token IDs, matching greedy argmax.
+    values = np.array(
+        [[3, 8, 1, 8, 8, 2, 0, 8], [0, 1, 2, 3, 4, 5, 6, 7], [5] * 8], dtype=np.float32
+    )
+    expected = np.argsort(-values, axis=-1, kind="stable")[:, :2]
+    with jax.set_mesh(mesh):
+        logits = jax.device_put(values, NamedSharding(mesh, P("data", "tensor")))
+        compiled = module._draft_topk.lower(logits, mesh, 2).compile()
+        np.testing.assert_array_equal(np.asarray(compiled(logits)), expected)

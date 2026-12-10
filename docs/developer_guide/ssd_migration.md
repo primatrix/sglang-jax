@@ -56,3 +56,22 @@ KV 分配和释放全部由 Draft 线程执行。分支共享完整且不可变�
 所有接受长度与 bonus 映射、部分就绪命中、前向执行期间切换/丢弃、分页释放与分配失败。
 这部分验证不包含 TPU kernel 执行与吞吐测量。当前每次 Draft forward 后仍需将少量 token ID
 传回 CPU 再推进下一步，设备端连续多步生成和双 Draft mesh 尚待后续实现。
+
+### CPU AOT 验证
+
+`benchmark/ssd/cpu_aot_smoke.py` 使用单层、256 词表的 dummy Qwen3 和 native attention，
+在八个模拟 CPU 设备中划分 Target TP4 与 Draft TP2。复现命令如下。
+
+```bash
+USE_DEVICE_TYPE=cpu JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 \
+SGLANG_JAX_AOT_DISPATCH=1 uv run --project python \
+python benchmark/ssd/cpu_aot_smoke.py --output-dir /tmp/ssd-cpu-aot
+```
+
+本次验证通过两侧 BS=1/2/4/8/16 的 extend/decode，共 20 个模型 AOT executable，
+重复执行输出一致，并通过真实模型 forward 完成四分支生成、全接受验证、缓存命中与回收。
+输出目录保存 `report.json` 和 executable HLO。该检查发现并修复了 TP 词表分片上直接
+调用 `lax.top_k` 的编译错误，现在只汇总各 shard 的局部 top-2 候选。
+
+测试使用缩小配置及 dummy 权重。macOS arm64 环境未安装 TPU 编译支持，
+TPU compile-only topology 查询失败，因此此结果不覆盖 TPU Pallas 编译、完整模型形状或性能。
