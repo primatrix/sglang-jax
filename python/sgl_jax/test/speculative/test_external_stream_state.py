@@ -52,3 +52,84 @@ def test_target_only_progress_after_starvation():
 )
 def test_reclaim_only_whole_pages_beyond_the_live_prefix(keep, page_size, expected):
     assert first_released_slot(keep, page_size) == expected
+
+
+def make_ssd_request():
+    from sgl_jax.srt.speculative.external_stream_state import DraftNode, DraftRequest
+
+    node = DraftNode(DraftStream([10], 4))
+    for position, token in enumerate([11, 12, 13, 14], 1):
+        node.stream.publish(0, position, token)
+        node.predictions[position] = (token, token + 100)
+    request = DraftRequest(node)
+    request.plan([11, 12, 13])
+    request.prepare_branches(4)
+    return request
+
+
+def test_fixed_fanout_includes_full_acceptance_bonus():
+    request = make_ssd_request()
+    assert set(request.branches) == {(0, 111), (1, 112), (2, 113), (3, 14)}
+    assert request.prepare_branches(4) == 0
+    assert request.branches[2, 113].stream.committed == [10, 11, 12, 113]
+    assert request.branches[3, 14].stream.committed == [10, 11, 12, 13, 14]
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 3])
+def test_target_outcome_promotes_matching_branch_and_preserves_partial_draft(count):
+    request = make_ssd_request()
+    key = next(key for key in request.branches if key[0] == count)
+    branch = request.branches[key]
+    branch.stream.publish(0, len(branch.stream.committed), 80)
+    request.pending_outcome = key
+    output = [11, 12, 13][:count] + [key[1]]
+    assert request.commit(output) == "branch_ready_hits"
+    assert request.active is branch
+    assert list(branch.stream.candidates) == [80]
+    assert not request.branches
+    assert request.window is None
+
+
+def test_pending_hit_retains_inflight_identity_but_miss_retires_old_node():
+    request = make_ssd_request()
+    branch = request.branches[1, 112]
+    request.pending_outcome = (1, 112)
+    assert request.commit([11, 112]) == "branch_pending_hits"
+    assert request.active is branch
+    assert branch.stream.publish(0, 3, 80)
+    request.pending_outcome = (0, 90)
+    assert request.commit([90]) == "branch_misses"
+    assert request.active is not branch
+    assert request.active.source is branch
+    assert request.active.stream.committed == [10, 11, 112, 90]
+    assert branch not in request.nodes()
+
+
+def test_changed_window_and_truncated_output_cannot_select_wrong_branch():
+    request = make_ssd_request()
+    old = request.branches[2, 113]
+    request.plan([11])
+    assert not request.branches
+    request.prepare_branches(4)
+    assert set(request.branches) == {(0, 111), (1, 12)}
+    request.pending_outcome = (1, 12)
+    assert request.commit([11]) == "branch_misses"
+    assert request.active is not old
+    assert request.active.stream.committed == [10, 11]
+
+
+@pytest.mark.parametrize("count", [0, 1, 2, 3])
+def test_verify_target_bonus_at_every_acceptance_length(count):
+    predictions = [11, 12, 13, 90]
+    predictions[count] = 90
+    tokens, accepted = verify_greedy([11, 12, 13], predictions)
+    assert accepted == count
+    assert tokens == [11, 12, 13][:count] + [90]
+
+
+def test_ngram_uses_only_confirmed_history():
+    from sgl_jax.srt.speculative.external_stream_state import ngram_proposals
+
+    assert ngram_proposals([1, 2, 3, 4, 7, 8, 1, 2, 3, 4], 3) == [7, 8, 1]
+    assert ngram_proposals([9], 3) == []
+    assert ngram_proposals([1, 2, 3], 3) == []
