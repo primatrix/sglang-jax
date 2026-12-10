@@ -109,7 +109,7 @@ def test_producer_batches_outcomes_and_discards_retired_forward(monkeypatch, hit
         tokens = batch.input_ids[ends] + 1
         return np.stack([tokens, tokens + 100], axis=1), 0
 
-    monkeypatch.setattr(module, "_predict", predict)
+    monkeypatch.setattr(module, "_predict_async", predict)
     worker.producer = threading.Thread(target=worker._produce)
     worker.producer.start()
     try:
@@ -296,3 +296,136 @@ def test_draft_topk_matches_global_ranking_across_vocab_shards(tp_size):
         logits = jax.device_put(values, NamedSharding(mesh, P("data", "tensor")))
         compiled = module._draft_topk.lower(logits, mesh, 2).compile()
         np.testing.assert_array_equal(np.asarray(compiled(logits)), expected)
+
+
+@pytest.mark.parametrize("page_size", [1, 4, 8])
+def test_unsubmitted_reservation_can_be_cancelled_at_page_boundary(page_size):
+    pool, allocator, kv = memory(page_size)
+    node = DraftNode(DraftStream(list(range(page_size)), 4))
+    kv.initialize(node)
+    kv.allocate([node], [node.stream.committed])
+    before = dict(kv.references)
+    available = allocator.available_size()
+    assert kv.reserve([node], [1]) is not None
+    assert node.processed == list(range(page_size))
+    kv.cancel([node], [page_size], [1])
+    assert dict(kv.references) == before
+    assert allocator.available_size() == available
+    kv.free(node)
+    assert allocator.available_size() == 512
+
+
+@pytest.mark.parametrize("action", ["continue", "replace", "ngram", "stop", "prepare_error"])
+def test_next_metadata_prepared_before_result_collection(monkeypatch, action):
+    worker = bare_worker()
+    prepared_event = threading.Event()
+    release = threading.Event()
+    collected = threading.Event()
+    original_prepare = worker._prepare_next_decode
+    calls = []
+
+    def prepare(selected):
+        result = original_prepare(selected)
+        if len(calls) == 1:
+            assert result is not None
+            assert not collected.is_set()
+            assert result.work.positions[0] == 1
+            assert result.work.seq_lens[0] == 2
+            assert len(selected[0][2].processed) == 1
+            prepared_event.set()
+            if action == "prepare_error":
+                result.cancel(worker.draft_kv)
+                raise RuntimeError("injected host preparation failure")
+        return result
+
+    def submit(draft, batch, top_k=1):
+        calls.append(batch)
+        ends = (
+            np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+            if batch.extend_seq_lens is not None
+            else np.arange(batch.real_bs)
+        )
+        tokens = batch.input_ids[ends] + 1
+        return (len(calls), np.stack([tokens, tokens + 100], axis=1)), 0
+
+    def collect(pending):
+        call, result = pending
+        if call == 1:
+            assert prepared_event.is_set(), "result wait happened before metadata preparation"
+            assert release.wait(5)
+            collected.set()
+        return result
+
+    monkeypatch.setattr(worker, "_prepare_next_decode", prepare)
+    monkeypatch.setattr(module, "_predict_async", submit)
+    monkeypatch.setattr(module.jax, "device_get", collect)
+    worker.producer = threading.Thread(target=worker._produce)
+    worker.producer.start()
+    try:
+        assert prepared_event.wait(5)
+        with worker.condition:
+            if action == "replace":
+                worker.requests["r"].commit([99])
+            elif action == "ngram":
+                worker.requests["r"].active.stream.candidates.extend([70, 71])
+            elif action == "stop":
+                worker.stopping = True
+            release.set()
+            if action == "continue":
+                assert worker.condition.wait_for(
+                    lambda: worker.stats["draft_prepared_reused"] > 0, timeout=5
+                )
+                assert calls[1].input_ids[0] == 11
+            elif action == "replace":
+                assert worker.condition.wait_for(
+                    lambda: worker.stats["draft_prepared_discarded"] > 0, timeout=5
+                )
+                assert worker.requests["r"].active.stream.committed == [10, 99]
+            elif action == "ngram":
+                assert worker.condition.wait_for(
+                    lambda: worker.stats["draft_prepared_discarded"] > 0, timeout=5
+                )
+                assert calls[1].input_ids[0] == 70
+            elif action == "prepare_error":
+                assert worker.condition.wait_for(
+                    lambda: worker.stats["draft_failures"] > 0, timeout=5
+                )
+                assert collected.is_set()
+    finally:
+        release.set()
+        worker.close()
+    assert collected.is_set()
+    assert worker.draft_allocator.available_size() == 512
+    assert not worker.draft_kv.references
+
+
+@pytest.mark.parametrize("page_size", [4, 8])
+def test_cancel_partial_page_reservation_preserves_existing_page(page_size):
+    pool, allocator, kv = memory(page_size)
+    node = DraftNode(DraftStream([10], 4))
+    kv.initialize(node)
+    kv.allocate([node], [[10]])
+    references = dict(kv.references)
+    assert kv.reserve([node], [1]) is not None
+    kv.cancel([node], [1], [1])
+    assert dict(kv.references) == references
+    assert pool.req_to_token[node.req_pool_idx, 0] != 0
+    assert pool.req_to_token[node.req_pool_idx, 1] == 0
+    kv.free(node)
+    assert allocator.available_size() == 512
+
+
+def test_next_reservation_pressure_keeps_current_forward_valid():
+    worker = bare_worker()
+    state = worker.requests["r"]
+    node = state.active
+    node.stream.committed = [10] * 512
+    worker.draft.max_req_len = 1024
+    worker.draft_pool.req_to_token = np.zeros((32, 1024), dtype=np.int32)
+    assert worker.draft_kv.initialize(node)
+    assert worker.draft_kv.allocate([node], [node.stream.committed]) is not None
+    assert worker._prepare_next_decode([("r", state, node, 512, 512)]) is None
+    assert not node.failed
+    assert len(node.processed) == 512
+    worker.draft_kv.free(node)
+    assert worker.draft_allocator.available_size() == 512

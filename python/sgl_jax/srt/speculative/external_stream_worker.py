@@ -4,6 +4,7 @@ import copy
 import logging
 import threading
 from collections import Counter
+from dataclasses import dataclass
 from functools import partial
 from itertools import islice
 
@@ -147,7 +148,7 @@ def _draft_topk(logits, mesh, count):
     return select(logits)
 
 
-def _predict(worker, batch, top_k=1):
+def _predict_async(worker, batch, top_k=1):
     with jax.set_mesh(worker.mesh):
         logits, _, misses = worker.forward_batch_generation(batch, skip_sample=True)
         if top_k == 1:
@@ -155,8 +156,33 @@ def _predict(worker, batch, top_k=1):
         else:
             top_k = min(top_k, logits.next_token_logits.shape[-1])
             ids = _draft_topk(logits.next_token_logits, worker.mesh, top_k)
-        ids = jax.device_get(ids)
-    return np.asarray(ids), misses
+    ids.copy_to_host_async()
+    return ids, misses
+
+
+def _predict(worker, batch, top_k=1):
+    ids, misses = _predict_async(worker, batch, top_k)
+    return np.asarray(jax.device_get(ids)), misses
+
+
+@dataclass
+class _PreparedDraft:
+    selected: list
+    work: ModelWorkerBatch
+    starts: np.ndarray
+
+    @property
+    def nodes(self):
+        return [item[2] for item in self.selected]
+
+    def cancel(self, kv):
+        kv.cancel(self.nodes, self.starts, np.ones(len(self.selected), dtype=np.int32))
+
+    def matches(self, selected):
+        return len(self.selected) == len(selected) and all(
+            old[0] == new[0] and old[1] is new[1] and old[2] is new[2] and old[3:] == new[3:]
+            for old, new in zip(self.selected, selected, strict=True)
+        )
 
 
 class ExternalStreamWorker:
@@ -283,11 +309,56 @@ class ExternalStreamWorker:
                     node = node.source
         return live
 
+    def _prepare_next_decode(self, selected):
+        """Prepare only rows whose next input is the pending forward's prediction."""
+        continuation = []
+        with self.condition:
+            for rid, state, node, end, position in selected:
+                limit = (
+                    len(state.window) + 1
+                    if node is state.active and state.window is not None
+                    else self.draft_tokens + 1
+                )
+                if (
+                    self.requests.get(rid) is state
+                    and node in state.nodes()
+                    and end == position
+                    and position == len(node.stream.committed) + node.stream.ahead
+                    and node.stream.ahead + 1 < limit
+                    and end < self.draft.max_req_len
+                ):
+                    continuation.append((rid, state, node, end + 1, position + 1))
+        if not continuation:
+            return None
+        nodes = [item[2] for item in continuation]
+        starts = np.array([len(node.processed) for node in nodes], dtype=np.int32)
+        slots = self.draft_kv.reserve(nodes, [1] * len(nodes))
+        if slots is None:
+            self.stats["draft_prepare_kv_pressure"] += 1
+            return None
+        try:
+            work = _worker_batch(
+                self.draft,
+                0,
+                np.array([node.req_pool_idx for node in nodes], dtype=np.int32),
+                starts,
+                [[0] for _ in nodes],
+                slots,
+                decode=True,
+            )
+        except Exception:
+            self.draft_kv.cancel(nodes, starts, [1] * len(nodes))
+            raise
+        return _PreparedDraft(continuation, work, starts)
+
     def _produce(self):
         owned = set()
+        prepared = None
         while True:
             with self.condition:
                 if self.stopping:
+                    if prepared is not None:
+                        prepared.cancel(self.draft_kv)
                     for node in owned:
                         self.draft_kv.free(node)
                     return
@@ -297,6 +368,11 @@ class ExternalStreamWorker:
                         state.plan(list(islice(active.stream.candidates, self.draft_tokens)))
                     self.stats["branches_created"] += state.prepare_branches(self.capacity)
                 live = self._live_nodes()
+                # Cancel before reclaiming any row referenced by the reservation.
+                if prepared is not None and any(node not in live for node in prepared.nodes):
+                    prepared.cancel(self.draft_kv)
+                    prepared = None
+                    self.stats["draft_prepared_discarded"] += 1
                 for node in owned - live:
                     self.draft_kv.free(node)
                 owned.intersection_update(live)
@@ -345,6 +421,10 @@ class ExternalStreamWorker:
                         budget -= end - start
                 for rid in dict.fromkeys(item[0] for item in selected):
                     self.requests[rid] = self.requests.pop(rid)
+                if prepared is not None and not prepared.matches(selected):
+                    prepared.cancel(self.draft_kv)
+                    prepared = None
+                    self.stats["draft_prepared_discarded"] += 1
                 if not selected:
                     self.condition.wait()
                     continue
@@ -352,23 +432,43 @@ class ExternalStreamWorker:
             nodes = [item[2] for item in selected]
             starts = np.array([len(node.processed) for node in nodes], dtype=np.int32)
             try:
-                slots = self.draft_kv.allocate(nodes, inputs)
-                if slots is None:
-                    raise RuntimeError("Draft KV exhausted")
-                rows = np.array([node.req_pool_idx for node in nodes], dtype=np.int32)
-                work = _worker_batch(
-                    self.draft,
-                    0,
-                    rows,
-                    starts,
-                    inputs,
-                    slots,
-                    decode=all(len(ids) == 1 for ids in inputs),
-                )
-                with jax.profiler.TraceAnnotation("ssd_draft_forward", rows=len(nodes)):
-                    predictions, _ = _predict(self.draft, work, top_k=2)
+                if prepared is not None:
+                    work = prepared.work
+                    # The token is the only unknown field in a prepared decode.
+                    work.input_ids[: len(nodes)] = [ids[0] for ids in inputs]
+                    for node, ids in zip(nodes, inputs, strict=True):
+                        node.processed.extend(ids)
+                    prepared = None
+                    self.stats["draft_prepared_reused"] += 1
+                else:
+                    slots = self.draft_kv.allocate(nodes, inputs)
+                    if slots is None:
+                        raise RuntimeError("Draft KV exhausted")
+                    rows = np.array([node.req_pool_idx for node in nodes], dtype=np.int32)
+                    work = _worker_batch(
+                        self.draft,
+                        0,
+                        rows,
+                        starts,
+                        inputs,
+                        slots,
+                        decode=all(len(ids) == 1 for ids in inputs),
+                    )
+                with jax.profiler.TraceAnnotation("ssd_draft_submit", rows=len(nodes)):
+                    pending, _ = _predict_async(self.draft, work, top_k=2)
+                try:
+                    with jax.profiler.TraceAnnotation("ssd_draft_prepare_next"):
+                        prepared = self._prepare_next_decode(selected)
+                finally:
+                    # Always drain submitted work before permitting KV reclamation,
+                    # including when host preparation raises an exception.
+                    with jax.profiler.TraceAnnotation("ssd_draft_collect"):
+                        predictions = np.asarray(jax.device_get(pending))
             except Exception:
                 logger.exception("SSD draft batch failed")
+                if prepared is not None:
+                    prepared.cancel(self.draft_kv)
+                    prepared = None
                 with self.condition:
                     for node in nodes:
                         node.failed = True

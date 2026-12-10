@@ -38,8 +38,16 @@ class DraftKV:
         return True
 
     def allocate(self, nodes, tokens):
+        slots = self.reserve(nodes, [len(ids) for ids in tokens])
+        if slots is not None:
+            for node, ids in zip(nodes, tokens, strict=True):
+                node.processed.extend(ids)
+        return slots
+
+    def reserve(self, nodes, widths):
+        """Reserve slots without claiming that their input KV has been computed."""
         starts = np.array([len(node.processed) for node in nodes], dtype=np.int32)
-        widths = np.array([len(ids) for ids in tokens], dtype=np.int32)
+        widths = np.asarray(widths, dtype=np.int32)
         size = self.allocator.page_size
         count = int(widths.sum())
         if size == 1:
@@ -55,15 +63,30 @@ class DraftKV:
         if slots is None:
             return None
         offset = 0
-        for node, start, ids in zip(nodes, starts, tokens, strict=True):
-            owned = slots[offset : offset + len(ids)]
-            self.pool.write((node.req_pool_idx, slice(start, start + len(ids))), owned)
+        for node, start, width in zip(nodes, starts, widths, strict=True):
+            owned = slots[offset : offset + width]
+            self.pool.write((node.req_pool_idx, slice(start, start + width)), owned)
             for index, slot in enumerate(owned, start=int(start)):
                 if index % size == 0:
                     self.references[int(slot) // size] += 1
-            node.processed.extend(ids)
-            offset += len(ids)
+            offset += width
         return slots
+
+    def cancel(self, nodes, starts, widths):
+        """Undo unsubmitted reservations, including new pages at a boundary."""
+        size = self.allocator.page_size
+        for node, start, width in zip(nodes, starts, widths, strict=True):
+            slots = self.pool.req_to_token[node.req_pool_idx]
+            release_from = (int(start) + size - 1) // size * size
+            release = slots[release_from : start + width : size].copy()
+            for slot in release:
+                page = int(slot) // size
+                self.references[page] -= 1
+                if self.references[page] != 0:
+                    raise RuntimeError("Unsubmitted draft page was shared")
+                del self.references[page]
+            self.allocator.free(release)
+            slots[start : start + width] = 0
 
     def free(self, node):
         if node.req_pool_idx is None:

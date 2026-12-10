@@ -54,8 +54,9 @@ KV 分配和释放全部由 Draft 线程执行。分支共享完整且不可变�
 
 本地 CPU 测试使用真实 KV allocator 和受控模型输出，覆盖多请求 ragged verify、
 所有接受长度与 bonus 映射、部分就绪命中、前向执行期间切换/丢弃、分页释放与分配失败。
-这部分验证不包含 TPU kernel 执行与吞吐测量。当前每次 Draft forward 后仍需将少量 token ID
-传回 CPU 再推进下一步，设备端连续多步生成和双 Draft mesh 尚待后续实现。
+这部分验证不包含 TPU kernel 执行与吞吐测量。当前在已提交 forward 执行期间提前准备下一步 decode 的 KV 槽、positions、
+页表和 padding；少量 token ID 回到 CPU 后填入已准备的输入。设备端连续多步生成和双 Draft mesh
+尚待后续实现。
 
 ### CPU AOT 验证
 
@@ -75,3 +76,19 @@ python benchmark/ssd/cpu_aot_smoke.py --output-dir /tmp/ssd-cpu-aot
 
 测试使用缩小配置及 dummy 权重。macOS arm64 环境未安装 TPU 编译支持，
 TPU compile-only topology 查询失败，因此此结果不覆盖 TPU Pallas 编译、完整模型形状或性能。
+
+
+### Draft 元数据预准备
+
+Draft forward 和 top-2 提交后立即发起异步 host copy，然后 CPU 在收集 token 之前准备下一步
+确定可继续的 decode 节点。预留的 KV 槽不计入 `processed`，因此新分支不能继承尚未执行的 KV。
+下一批节点、请求对象、输入位置与预测位置完全匹配时填入 token 并复用元数据；发生请求取消、
+Target outcome 切换、n-gram 插入或批次增删时撤销预留并重新组批。
+
+准备阶段出错也会先收集已提交结果，再允许页释放。profiling 标记为 `ssd_draft_submit`、
+`ssd_draft_prepare_next` 和 `ssd_draft_collect`。统计项 `draft_prepared_reused`、
+`draft_prepared_discarded`、`draft_prepare_kv_pressure` 记录复用、丢弃和预留失败。
+
+本地 CPU-AOT 的一次四分支运行复用了 5 批预准备数据，丢弃了 2 批。此计数验证控制流，
+实际 TPU bubble 和吞吐变化仍需设备 profile。首轮编译、依赖新 token 的分支创建、
+chunked prefill、attention backend 的设备元数据生成仍有同步工作。

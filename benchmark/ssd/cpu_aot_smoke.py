@@ -186,6 +186,7 @@ def run(directory):
         finally:
             external.close()
         assert not external.draft_kv.references
+        assert external.stats["draft_prepared_reused"] > 0
         report = dict(
             backend="cpu",
             target_tp=4,
