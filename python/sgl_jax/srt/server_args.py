@@ -2112,11 +2112,7 @@ class ServerArgs:
         draft = self.speculative_draft_device_indexes or []
         if len(set(target)) != self.tp_size or len(target) != self.tp_size:
             raise ValueError("STANDALONE requires --device-indexes with one index per TP device")
-        if (
-            len(set(draft)) != self.tp_size
-            or len(draft) != self.tp_size
-            or set(target) & set(draft)
-        ):
+        if not draft or len(set(draft)) != len(draft) or set(target) & set(draft):
             raise ValueError(
                 "STANDALONE requires a disjoint TP mesh in --speculative-draft-device-indexes"
             )
@@ -2141,10 +2137,8 @@ class ServerArgs:
             raise ValueError("STANDALONE requires device-resident KV cache")
         if not self.speculative_draft_model_path:
             raise ValueError("STANDALONE requires --speculative-draft-model-path")
-        if not 1 <= self.speculative_num_draft_tokens <= self.speculative_stream_buffer_tokens:
-            raise ValueError(
-                "STANDALONE requires a positive verify width within the stream capacity"
-            )
+        if not 2 <= self.speculative_num_draft_tokens <= self.speculative_stream_buffer_tokens:
+            raise ValueError("STANDALONE requires a verify width >= 2 within the stream capacity")
         if not 0 <= self.speculative_stream_wait_ms < float("inf"):
             raise ValueError("STANDALONE requires a finite non-negative stream wait")
 

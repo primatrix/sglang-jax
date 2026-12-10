@@ -1,6 +1,6 @@
 # SSD 迁移到 SGLang-JAX
 
-项目从 SGLang-JAX 本地 `main` 的 `ae890f343` 开始。这里保存 SSD 的协议、实现入口和 TPU 验收计划。TorchTPU 跑分和复现方式见 [SSD 历史实验](ssd_torchtpu_experiments.md)。SGLang-JAX 的 SSD 运行时代码待实现。
+项目从 SGLang-JAX 本地 `main` 的 `ae890f343` 开始。这里保存 SSD 的协议、实现入口和 TPU 验收计划。TorchTPU 跑分和复现方式见 [SSD 历史实验](ssd_torchtpu_experiments.md)。SGLang-JAX 的 SSD 运行时位于 `external_stream_worker.py`，当前已接入单 Draft mesh 的多分支缓存。
 
 ## 目标与第一阶段范围
 
@@ -32,3 +32,27 @@
 2. 接入单 Draft，先实现请求轮次、线性候选验证、超时和取消清理，再加入按接受长度分支及部分回包。验证重复与乱序消息、KV 页引用回收和候选在真实前缀上的验证路径。
 3. 在同一台 v7x-8 上顺序测单 Draft 与双 Draft。先沿用 seed 42 的 GSM8K 16 题，测 BS=1/4，再扩展到 BS=1/2/4/8/16 和固定单 token、随机长输入工作负载。BS=4 的 700 tok/s 是历史测量目标，适用性以原生 JAX 基线和运行布局为准。
 4. 将预热、计时和 XProf 分开。按请求和轮次记录 verify、Draft 提交、设备执行、候选发布和 Target 读包。每次 Falcon 评估保存并检查 Draft XProf。记录吞吐、TTFT、TPOT P50/P95、接受长度、完整就绪率、回退率、两侧拓扑、代码 SHA、实验 ID 与产物。实验代码用本地签名提交。 [Benchmark and Profiling](benchmark_and_profiling.md)
+
+
+## 当前实现与本地验证
+
+使用 `--speculative-algorithm STANDALONE` 配合
+`--speculative-draft-device-indexes` 启用外部 SSD。Target TP 来自 `--tp-size`，
+Draft TP 来自 Draft device indexes 的数量，两组设备必须互不重叠。
+`--speculative-num-draft-tokens 4` 表示每个请求最多三个候选和一个 Target bonus，
+完整窗口的固定 fan-out 为 `acc_len=0/1/2/3` 各一条。部分回包只准备实际窗口对应的结果。
+
+Draft 保留每个位置的 top-2。拒绝位置排除当前候选后取最高分 token，
+全接受位置额外执行一次 Draft forward 取得 top-1 bonus。主链达到候选长度后便开始
+规划下一轮分支，Target 验证期间后台线程将可推进的主链与分支合并为一次 forward。
+Target 返回的接受长度和真实 bonus 用于选择分支，完整或部分就绪的候选可供下一轮验证。
+未命中时从真实确认前缀恢复，候选为空时尝试已确认历史的 n-gram，查不到则由 Target 推进。
+
+KV 分配和释放全部由 Draft 线程执行。分支共享完整且不可变的前缀页，未满尾页在私有页
+重新计算。引用计数保护共享页，命中时保留原分支对象，未命中时建立新对象。
+迟到 forward 仅允许向当前活跃节点发布，失效 KV 在 forward 完成后回收。
+
+本地 CPU 测试使用真实 KV allocator 和受控模型输出，覆盖多请求 ragged verify、
+所有接受长度与 bonus 映射、部分就绪命中、前向执行期间切换/丢弃、分页释放与分配失败。
+这部分验证不包含 TPU kernel 执行与吞吐测量。当前每次 Draft forward 后仍需将少量 token ID
+传回 CPU 再推进下一步，设备端连续多步生成和双 Draft mesh 尚待后续实现。

@@ -515,7 +515,12 @@ class SchedulerOutputProcessorMixin:
                         if req.finished():
                             break
                     self.external_stream.finish_verify(
-                        batch, i, new_accepted_len, accepted[i], widths[i]
+                        batch,
+                        i,
+                        new_accepted_len,
+                        accepted[i],
+                        widths[i],
+                        output_tokens=[int(token) for token in next_token_id],
                     )
                     info.output_ids[i] = req.output_ids[-1]
                     self.num_generated_tokens += new_accepted_len
