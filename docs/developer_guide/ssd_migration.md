@@ -92,3 +92,64 @@ Target outcome 切换、n-gram 插入或批次增删时撤销预留并重新组�
 本地 CPU-AOT 的一次四分支运行复用了 5 批预准备数据，丢弃了 2 批。此计数验证控制流，
 实际 TPU bubble 和吞吐变化仍需设备 profile。首轮编译、依赖新 token 的分支创建、
 chunked prefill、attention backend 的设备元数据生成仍有同步工作。
+
+
+### AOT 结构审计与对比边界
+
+CPU smoke 的报告现在逐 case 记录实际 token 数、padding 后 token/BS、padding 比例和输出 ID
+形状，避免把启动参数中的 bucket 当作实际编译形状。重新执行仍通过 20 个模型 AOT 配置及
+四分支生成、verify、命中切换与回收。
+
+本次默认配置的 Draft extend 在 BS=1/2/4/8/16 时实际输入为 4/8/16/32/64 token，
+均 padding 到 64；decode 为 1/2/4/8/16，无额外 token padding。Target verify 的
+extend 使用显式 verify buckets，分别为 4/8/16/32/64。优先研究 Draft 专用小 extend
+bucket，并同时检查最大 BS、attention 元数据与预编译缓存的一致性；不能仅修改启动参数。
+
+Draft 模型 HLO 返回每个 TP rank 的本地词表 logits（本配置 BS=1 时为 bf16[1,128]），
+随后 `_draft_topk` 作为独立 JIT 执行。当前 HLO 导出仅覆盖模型 dispatcher，不包含独立
+selection executable。后续应补 selection HLO，并评估将 head/top-2 纳入同一编译边界；
+本地 logits 输出不等于完整词表跨设备 all-gather，现有 top-2 只交换局部候选。
+
+当前 `STANDALONE + speculative_draft_device_indexes` 入口就是 ExternalStreamWorker 的
+异步 SSD 路径，并不是普通同步 draft→verify 基线。scheduler 的其他分支只创建 EAGLE
+或 DFLASH 系列 worker，没有独立的同步 STANDALONE worker。因此目前不能声称已支持
+SSD 与同步 standalone speculative decoding 的端到端公平对比。独立运行 draft 模型
+只能作为模型 forward 基线，不能替代该对比。
+
+下一阶段在 CPU-AOT 层补齐同步基线、相同 token/KV 工作量下的输出一致性，以及 selection
+HLO 和不规则 BS/部分接受窗口覆盖。真实模型词表、层数与 TPU FA/Pallas lowering 仍需
+另行验证；这里的 padding 比例、HLO 大小和执行次数都不代表 TPU 延迟或吞吐收益。
+
+
+### CPU-AOT 对照扩展
+
+`cpu_aot_smoke.py` 现额外执行三组检查，仍使用缩小的 dummy Qwen3：
+
+- 小 bucket 消融：仅在本地 smoke 中临时将 Draft token buckets 改为
+  1/2/4/8/16/32/64，再恢复原配置。BS=1/2/4/8 的四 token extend 从
+  64 降到 4/8/16/32，所有 top-2 ID 与原 bucket 一致。共比较十组 extend/decode，
+  这验证 CPU native attention 可编译，不修改服务端或 TPU 的 bucket 策略。
+- 独立 selection AOT：五种 BS 的分片 top-2 导出为 `draft-selection-bs*.hlo.txt`，
+  使用跨 shard 的无并列随机排列分数，与 NumPy 排序结果逐项比对。
+- 同步功能参考：先串行生成三个 draft 候选，再执行 Target verify；并额外构造
+  acc_len=0/1/2/3 的窗口，检查输出与 Target 自回归一致。该参考重算前缀，只有一个
+  请求的一轮验证，不包含生产 KV 复用、scheduler 或吞吐对比，不能称为公平性能基线。
+
+扩展运行通过，导出 11 个 Target、14 个 Draft 模型 executable 以及 5 个 selection HLO。
+原四分支 SSD 流程仍通过，预准备复用 5 次。真实 TPU 上小 bucket 的可用性、融合收益，
+以及多轮同步 serving 基线仍待实现和验证。
+
+
+### 持续 KV 的多轮 CPU 检查
+
+新增 `persistent_reference`：Target 自回归参考、串行 Draft、生产 Target verify 分别持有
+独立且跨轮保留的 KV。连续九轮覆盖自然候选和强制 acc_len=0/1/2/3，直接调用
+`ExternalStreamWorker.verify` 与 `finish_verify`，检查生成前缀与自回归参考一致、
+Target 已提交 KV 长度、被拒绝 token 的页表清理，以及结束后两侧 allocator/请求池
+容量完全恢复。page_size=4，序列跨多个页边界；Draft 只重算回滚后的后缀。
+
+此检查通过 CPU AOT。强制接受窗口通过干预候选 ID 构造，依旧使用真实模型前向；
+权重仍为 dummy。这不是完整 scheduler 或异步 SSD 的多轮配对测试：每轮创建新的
+DraftRequest 来注入候选，没有执行生产 Draft 分支 commit/切换。因此只能证明该配置
+下的生产 Target verify/回滚和串行持久 KV 功能，不能据此宣称完整 standalone serving
+或公平性能基线已经完成。未运行 TPU。

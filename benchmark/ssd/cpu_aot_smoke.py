@@ -11,20 +11,30 @@ import argparse
 import copy
 import json
 import tempfile
+import threading
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
 import jax
 import numpy as np
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast, Qwen3Config
 
 from sgl_jax.srt.managers.tp_worker import ModelWorker
 from sgl_jax.srt.server_args import ServerArgs
+from sgl_jax.srt.speculative.external_stream_state import (
+    DraftNode,
+    DraftRequest,
+    DraftStream,
+)
 from sgl_jax.srt.speculative.external_stream_worker import (
     ExternalStreamWorker,
     _allocate,
+    _draft_topk,
     _predict,
     _trim,
     _worker_batch,
@@ -61,7 +71,19 @@ def compile_shapes(worker, top_k):
             for req in reqs:
                 _trim(pool, allocator, req.req_pool_idx, 0, width)
                 pool.free(req)
-            cases.append(dict(bs=bs, mode="decode" if decode else "extend", top_k=top_k))
+            cases.append(
+                dict(
+                    bs=bs,
+                    mode="decode" if decode else "extend",
+                    top_k=top_k,
+                    real_tokens=bs * width,
+                    padded_tokens=int(batch.input_ids.shape[0]),
+                    padded_bs=int(batch.seq_lens.shape[0]),
+                    padding_ratio=float(batch.input_ids.shape[0] / (bs * width)),
+                    selected_ids_shape=list(first.shape),
+                    selected_ids=first.tolist(),
+                )
+            )
     return cases
 
 
@@ -76,6 +98,218 @@ def dump_executables(worker, directory, role):
             count += 1
     assert count
     return count
+
+
+def selection_aot(worker, directory):
+    """Compile the separate selection boundary and check it against NumPy."""
+    cases = []
+    for bs in (1, 2, 4, 8, 16):
+        vocab = worker.model_config.vocab_size
+        # Unique scores exercise cross-shard selection without tie ambiguity.
+        rng = np.random.default_rng(bs)
+        values = np.stack([rng.permutation(vocab) for _ in range(bs)]).astype(np.float32)
+        with jax.set_mesh(worker.mesh):
+            logits = jax.device_put(values, NamedSharding(worker.mesh, P("data", "tensor")))
+            executable = _draft_topk.lower(logits, worker.mesh, 2).compile()
+            actual = np.asarray(executable(logits))
+        np.testing.assert_array_equal(actual, np.argsort(-values, axis=-1)[:, :2])
+        filename = f"draft-selection-bs{bs}.hlo.txt"
+        (directory / filename).write_text(executable.as_text())
+        cases.append(dict(bs=bs, vocab=vocab, hlo=filename, numpy_match=True))
+    return cases
+
+
+def serial_reference(target, draft):
+    """Single-request synchronous draft/verify reference, outside the scheduler.
+
+    Rebuilds prefixes for clarity: this is a correctness oracle, not a timing
+    baseline with production-equivalent KV reuse.
+    """
+
+    def forward(worker, tokens, all_logits=False):
+        pool, allocator = worker.get_memory_pool()
+        req = SimpleNamespace(req_pool_idx=None)
+        rows = np.array(pool.alloc([req]))
+        slots = _allocate(pool, allocator, rows, np.array([0]), np.array([len(tokens)]))
+        try:
+            batch = _worker_batch(
+                worker,
+                0,
+                rows,
+                np.array([0]),
+                [tokens],
+                slots,
+                verify_buckets=[1, 2, 4, 8, 16, 32, 64] if all_logits else None,
+            )
+            ids, _ = _predict(worker, batch, top_k=1)
+            return ids[: len(tokens)] if all_logits else ids[:1]
+        finally:
+            _trim(pool, allocator, req.req_pool_idx, 0, len(tokens))
+            pool.free(req)
+
+    prompt = [10]
+    oracle = []
+    for _ in range(4):
+        oracle.append(int(forward(target, prompt + oracle)[0]))
+    candidates = []
+    for _ in range(3):
+        candidates.append(int(forward(draft, prompt + candidates)[0]))
+
+    cases = []
+    # Natural draft plus controlled mismatch positions cover every verify window.
+    proposals = [("natural", candidates)]
+    for accepted in range(4):
+        proposal = oracle[:3].copy()
+        if accepted < 3:
+            proposal[accepted] = (proposal[accepted] + 1) % target.model_config.vocab_size
+        proposals.append((f"accept_{accepted}", proposal))
+    for name, proposal in proposals:
+        predictions = forward(target, prompt + proposal, all_logits=True).tolist()
+        accepted = next((i for i in range(3) if proposal[i] != predictions[i]), 3)
+        emitted = proposal[:accepted] + [predictions[accepted]]
+        assert emitted == oracle[: accepted + 1]
+        if name.startswith("accept_"):
+            assert accepted == int(name[-1])
+        cases.append(dict(case=name, accepted=accepted, emitted=emitted, target_match=True))
+    return dict(
+        cases=cases,
+        limitation="Single round; prefix recomputation; no scheduler or throughput comparison.",
+    )
+
+
+def persistent_reference(target, draft, template_req):
+    """Exercise production verify/rollback over persistent KV, without a producer."""
+
+    class Cursor:
+        def __init__(self, worker):
+            self.worker = worker
+            self.pool, self.allocator = worker.get_memory_pool()
+            self.req = SimpleNamespace(req_pool_idx=None)
+            self.rows = np.array(self.pool.alloc([self.req]))
+            self.length = 0
+
+        def append(self, tokens):
+            starts = np.array([self.length])
+            slots = _allocate(self.pool, self.allocator, self.rows, starts, np.array([len(tokens)]))
+            assert slots is not None
+            work = _worker_batch(
+                self.worker,
+                0,
+                self.rows,
+                starts,
+                [tokens],
+                slots,
+                decode=len(tokens) == 1,
+            )
+            self.length += len(tokens)
+            ids, _ = _predict(self.worker, work)
+            return int(ids[0])
+
+        def trim(self, keep):
+            _trim(self.pool, self.allocator, self.req.req_pool_idx, keep, self.length)
+            self.length = keep
+
+        def close(self):
+            self.trim(0)
+            self.pool.free(self.req)
+
+    pool, allocator = target.get_memory_pool()
+    draft_pool, draft_allocator = draft.get_memory_pool()
+    before = (
+        pool.available_size(),
+        allocator.available_size(),
+        draft_pool.available_size(),
+        draft_allocator.available_size(),
+    )
+    reference, drafting = Cursor(target), Cursor(draft)
+    req = copy.copy(template_req)
+    req.rid, req.req_pool_idx, req.output_ids = "serial", None, []
+    req.sampling_params = copy.copy(req.sampling_params)
+    req.sampling_params.max_new_tokens = 100
+    rows = np.array(pool.alloc([req]))
+    harness = object.__new__(ExternalStreamWorker)
+    harness.target, harness.condition = target, threading.Condition()
+    harness.stats, harness.requests = Counter(), {}
+    harness.max_width, harness.draft_tokens, harness.capacity = 64, 3, 8
+    harness.wait_seconds, harness.verify_buckets = 0, [1, 2, 4, 8, 16, 32, 64]
+    committed, oracle, records = [10], [], []
+    target_length = 0
+    try:
+        for round_id, forced in enumerate([None, 0, 1, 2, 3, 0, 2, 1, 3]):
+            while len(oracle) < len(req.output_ids) + 4:
+                oracle.append(reference.append([10 if not oracle else oracle[-1]]))
+            expected = oracle[len(req.output_ids) : len(req.output_ids) + 4]
+            proposal = []
+            for i in range(3):
+                pending = (committed + proposal)[drafting.length :]
+                token = drafting.append(pending)
+                if forced is not None:
+                    token = expected[i]
+                    if i == forced:
+                        token = (token + 1) % target.model_config.vocab_size
+                proposal.append(token)
+            state = DraftRequest(DraftNode(DraftStream(committed.copy(), 8)))
+            state.active.stream.candidates.extend(proposal)
+            harness.requests = {req.rid: state}
+            # Mirror the scheduler: reserve the newest anchor, which has no KV yet.
+            assert target_length == len(committed) - 1
+            assert (
+                _allocate(pool, allocator, rows, np.array([target_length]), np.array([1]))
+                is not None
+            )
+            target_length += 1
+            req.seqlen = len(committed)
+            info = SimpleNamespace(
+                reqs=[req],
+                input_ids=np.array([committed[-1]]),
+                seq_lens=np.array([target_length]),
+                seq_lens_sum=target_length,
+                req_pool_indices=rows,
+            )
+            batch = SimpleNamespace(reqs_info=[info])
+            _, outputs, accepted, widths, _ = harness.verify(batch)
+            assert outputs[0] == expected[: len(outputs[0])]
+            if forced is not None:
+                assert accepted[0] == forced
+            harness.finish_verify(batch, 0, len(outputs[0]), accepted[0], widths[0], outputs[0])
+            target_length = int(info.seq_lens[0])
+            assert target_length == len(committed) + accepted[0]
+            drafting.trim(min(drafting.length, target_length))
+            req.output_ids.extend(outputs[0])
+            committed.extend(outputs[0])
+            assert req.output_ids == oracle[: len(req.output_ids)]
+            assert np.all(
+                pool.req_to_token[req.req_pool_idx, target_length : target_length + 3] == 0
+            )
+            records.append(
+                dict(
+                    round=round_id,
+                    forced_accept=forced,
+                    accepted=accepted[0],
+                    target_kv=target_length,
+                    draft_kv=drafting.length,
+                    output_tokens=len(req.output_ids),
+                )
+            )
+    finally:
+        _trim(pool, allocator, req.req_pool_idx, 0, target_length)
+        pool.free(req)
+        reference.close()
+        drafting.close()
+    after = (
+        pool.available_size(),
+        allocator.available_size(),
+        draft_pool.available_size(),
+        draft_allocator.available_size(),
+    )
+    assert before == after, (before, after)
+    return dict(
+        rounds=records,
+        output_ids=req.output_ids,
+        pools_restored=True,
+        production_verify=True,
+        limitation="Single request, dummy weights, no scheduler/thread comparison.",
+    )
 
 
 def run(directory):
@@ -127,6 +361,18 @@ def run(directory):
         try:
             target_cases = compile_shapes(target, 1)
             draft_cases = compile_shapes(external.draft, 2)
+            # CPU-only ablation: do not change the serving bucket policy yet.
+            manager = external.draft.compilation_manager
+            original_buckets = manager.token_buckets
+            try:
+                manager.token_buckets = [1, 2, 4, 8, 16, 32, 64]
+                small_bucket_cases = compile_shapes(external.draft, 2)
+            finally:
+                manager.token_buckets = original_buckets
+            for original, small in zip(draft_cases, small_bucket_cases, strict=True):
+                assert original["selected_ids"] == small["selected_ids"]
+            selection_cases = selection_aot(external.draft, directory)
+            standalone_reference = serial_reference(target, external.draft)
             # Use the real producer and model forward to fill all four branches.
             params = SimpleNamespace(
                 top_k=1,
@@ -187,6 +433,7 @@ def run(directory):
             external.close()
         assert not external.draft_kv.references
         assert external.stats["draft_prepared_reused"] > 0
+        persistent = persistent_reference(target, external.draft, req)
         report = dict(
             backend="cpu",
             target_tp=4,
@@ -194,6 +441,10 @@ def run(directory):
             config=config.to_dict(),
             target_cases=target_cases,
             draft_cases=draft_cases,
+            draft_small_bucket_cases=small_bucket_cases,
+            selection_cases=selection_cases,
+            standalone_reference=standalone_reference,
+            persistent_reference=persistent,
             stats=external.snapshot(),
             target_aot_executables=dump_executables(target, directory, "target"),
             draft_aot_executables=dump_executables(external.draft, directory, "draft"),
@@ -201,7 +452,10 @@ def run(directory):
         )
         (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         print(
-            json.dumps({key: value for key, value in report.items() if key != "config"}, indent=2)
+            json.dumps(
+                {key: value for key, value in report.items() if key != "config"},
+                indent=2,
+            )
         )
 
 
