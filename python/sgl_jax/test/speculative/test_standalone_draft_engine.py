@@ -108,6 +108,7 @@ def bare_worker(mode="ssd"):
     worker.capacity = 4
     worker.draft_tokens = 3
     worker.branch_accept_lengths = None
+    worker.use_split_steps = False
     worker.prefill_chunk = 32
     worker.draft_batch_limit = 16
     worker.draft_token_limit = 64
@@ -974,60 +975,67 @@ def test_batched_device_page_copy_preserves_source_and_other_pages():
         np.testing.assert_array_equal(left, right)
 
 
-def test_recurrent_draft_drains_retired_batch_before_reusing_kv(monkeypatch):
+@pytest.mark.parametrize("outcome", [[99], [11]])
+def test_split_steps_drain_one_queued_step_before_reusing_kv(monkeypatch, outcome):
     worker = bare_worker()
-    worker.use_recurrent = True
+    worker.use_split_steps = True
     entered, resume = threading.Event(), threading.Event()
-    batches = []
+    queued, drain = threading.Event(), threading.Event()
+    batches, collected = [], []
+    old = worker.requests["r"].active
 
-    def predict(draft, batch, allocated, steps):
-        assert steps > 1
-        batches.append(steps)
-        ends = (
-            np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
-            if batch.extend_seq_lens is not None
-            else np.arange(batch.real_bs)
-        )
-        tokens = batch.input_ids[ends]
-        result = np.zeros((len(tokens), steps, 2), dtype=np.int32)
-        for depth in range(steps):
-            result[:, depth, 0] = tokens + depth + 1
-            result[:, depth, 1] = tokens + depth + 101
-        if len(batches) == 1:
+    def predict(draft, batch, previous=None):
+        number = len(batches) + 1
+        batches.append(batch)
+        if previous is None:
+            ends = (
+                np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+                if batch.extend_seq_lens is not None
+                else np.arange(batch.real_bs)
+            )
+            tokens = batch.input_ids[ends] + 1
+        else:
+            assert previous[0] == number - 1
+            tokens = previous[1][:, 0] + 1
+        return (number, np.stack([tokens, tokens + 100], axis=1)), 0
+
+    def collect(pending):
+        number, result = pending
+        if number == 1:
+            assert len(batches) == 2, "next step must launch before the first Host wait"
             entered.set()
             assert resume.wait(5)
-        return result, 0
+        elif number == 2:
+            queued.set()
+            assert drain.wait(5)
+        collected.append(number)
+        return result
 
-    def predict_single(draft, batch, top_k):
-        ends = (
-            np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
-            if batch.extend_seq_lens is not None
-            else np.arange(batch.real_bs)
-        )
-        tokens = batch.input_ids[ends] + 1
-        return np.stack([tokens, tokens + 100], axis=1), 0
-
-    monkeypatch.setattr(module, "_predict_async", predict_single)
-    monkeypatch.setattr(module, "_predict_recurrent_async", predict)
+    monkeypatch.setattr(module, "_predict_step_async", predict)
+    monkeypatch.setattr(module.jax, "device_get", collect)
     worker.producer = threading.Thread(target=worker._produce)
     worker.producer.start()
     try:
         assert entered.wait(5)
+        worker.commit("r", 0, outcome)
+        resume.set()
+        assert queued.wait(5)
+        assert len(batches) == 2, "retired path must not enqueue a third forward"
+        assert old.req_pool_idx is not None, "queued work still owns its KV"
+        drain.set()
         with worker.condition:
-            old = worker.requests["r"].active
-            worker.commit("r", 0, [99])
-            assert worker.requests["r"].active.source is old
-            resume.set()
             assert worker.condition.wait_for(
                 lambda: worker.requests["r"].active.stream.ahead >= 4, timeout=5
             )
             node = worker.requests["r"].active
-            assert list(node.stream.candidates) == [100, 101, 102, 103]
-            assert node.processed == [10, 99, 100, 101, 102]
+            assert list(node.stream.candidates) == list(range(outcome[-1] + 1, outcome[-1] + 5))
+            assert node.processed == [10, *outcome, *list(node.stream.candidates)[:3]]
             assert worker.stats["draft_discarded"] > 0
     finally:
         resume.set()
+        drain.set()
         worker.close()
+    assert collected[:2] == [1, 2]
     assert worker.draft_allocator.available_size() == 512
     assert not worker.draft_kv.references
 
@@ -1076,19 +1084,22 @@ def test_device_page_copy_with_explicit_tp_sharding():
     np.testing.assert_array_equal(copied, expected)
 
 
-def test_recurrent_precompile_covers_buckets_and_releases_all_kv(monkeypatch):
+def test_step_handoff_precompile_covers_buckets_and_releases_all_kv(monkeypatch):
     worker = bare_worker()
     calls = []
 
-    def predict(draft, batch, allocated, steps):
-        calls.append((batch.real_bs, steps))
-        np.testing.assert_array_equal(batch.seq_lens, np.ones(batch.real_bs))
-        np.testing.assert_array_equal(allocated, np.full(batch.real_bs, 4))
-        return np.zeros((batch.real_bs, steps, 2), np.int32), 0
+    def predict(draft, batch, previous=None):
+        calls.append((batch.real_bs, previous is not None))
+        np.testing.assert_array_equal(
+            batch.seq_lens, np.full(batch.real_bs, 1 + (previous is not None))
+        )
+        if previous is not None:
+            assert previous.shape == (batch.real_bs, 2)
+        return np.zeros((batch.real_bs, 2), np.int32), 0
 
-    monkeypatch.setattr(module, "_predict_recurrent_async", predict)
-    worker._precompile_recurrent()
-    assert calls == [(1, 4), (4, 4), (16, 4)]
+    monkeypatch.setattr(module, "_predict_step_async", predict)
+    worker._precompile_step_handoff()
+    assert calls == [(bs, handoff) for bs in (1, 4, 16) for handoff in (False, True)]
     assert not worker.draft_kv.references
     assert worker.draft_allocator.available_size() == 512
 
@@ -1179,3 +1190,162 @@ def test_batch_reclaim_preserves_live_sibling_pages_and_allocator_capacity(page_
     assert allocator.available_size() == 512
     assert pool.available_size() == 32
     assert allocator.is_not_in_free_group
+
+
+@pytest.mark.parametrize("lengths,main_steps", [(None, 4), ((2,), 3), ((2, 3), 4)])
+def test_split_step_budgets_and_branch_candidates(monkeypatch, lengths, main_steps):
+    worker = bare_worker()
+    state = worker.requests["r"]
+    state.branch_accept_lengths = lengths
+    calls = []
+
+    def predict(draft, batch, previous=None):
+        calls.append(batch)
+        if previous is None:
+            ends = (
+                np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+                if batch.extend_seq_lens is not None
+                else np.arange(batch.real_bs)
+            )
+            tokens = batch.input_ids[ends] + 1
+        else:
+            tokens = previous[:, 0] + 1
+        return np.stack([tokens, tokens + 100], axis=1), 0
+
+    def advance(node):
+        assert worker.draft_kv.initialize(node)
+        start = len(node.processed)
+        prefix = node.stream.committed
+        inputs = [prefix[start:]]
+        slots = worker.draft_kv.allocate([node], inputs)
+        batch = module._worker_batch(
+            worker.draft,
+            0,
+            np.array([node.req_pool_idx], np.int32),
+            np.array([start], np.int32),
+            inputs,
+            slots,
+            decode=len(inputs[0]) == 1,
+        )
+        before = len(calls)
+        worker._run_split_steps([("r", state, node, len(prefix), len(prefix))], batch)
+        return len(calls) - before
+
+    monkeypatch.setattr(module, "_predict_step_async", predict)
+    assert advance(state.active) == main_steps
+    assert list(state.active.stream.candidates) == list(range(11, 11 + main_steps))
+    state.plan([11, 12, 13])
+    state.prepare_branches(worker.capacity)
+    assert set(key[0] for key in state.branches) == set(range(4) if lengths is None else lengths)
+    for (accepted, correction), node in state.branches.items():
+        assert advance(node) == 3
+        assert list(node.stream.candidates) == [correction + 1, correction + 2, correction + 3]
+        assert node.processed == [
+            10,
+            *[11, 12, 13][:accepted],
+            correction,
+            correction + 1,
+            correction + 2,
+        ]
+    worker.draft_kv.free_many(state.nodes())
+    assert not worker.draft_kv.references
+    assert worker.draft_allocator.available_size() == 512
+
+
+@pytest.mark.parametrize("failure", ["prepare", "submit", "publish", "stop"])
+def test_split_step_failure_drains_and_recovers_kv(monkeypatch, failure):
+    worker = bare_worker()
+    worker.use_split_steps = True
+    state = worker.requests["r"]
+    submitted, drained = [], []
+    failed = threading.Event()
+
+    def predict(draft, batch, previous=None):
+        if previous is not None and failure == "submit":
+            raise RuntimeError("injected next-step submission failure")
+        result = np.array([[11 + len(submitted), 111 + len(submitted)]], np.int32)
+        submitted.append(result)
+        return result, 0
+
+    prepare = worker._prepare_next_decode
+
+    def prepare_next(selected):
+        if failure == "prepare":
+            raise RuntimeError("injected next-step preparation failure")
+        if failure == "stop":
+            with worker.condition:
+                worker.stopping = True
+        return prepare(selected)
+
+    def publish(*args):
+        if args[-1]:
+            failed.set()
+        elif failure == "publish":
+            raise RuntimeError("injected candidate publication failure")
+
+    def drain(result):
+        drained.append(id(result))
+        return result
+
+    monkeypatch.setattr(module, "_predict_step_async", predict)
+    monkeypatch.setattr(worker, "_prepare_next_decode", prepare_next)
+    monkeypatch.setattr(module.jax, "device_get", drain)
+    monkeypatch.setattr(module.jax, "block_until_ready", drain)
+    worker.publish = publish
+    worker.producer = threading.Thread(target=worker._produce)
+    worker.producer.start()
+    try:
+        if failure == "stop":
+            worker.producer.join(5)
+            assert not worker.producer.is_alive()
+        else:
+            assert failed.wait(5)
+            assert state.active.failed
+    finally:
+        worker.close()
+    assert set(drained) == {id(result) for result in submitted}
+    assert len(submitted) == (2 if failure == "publish" else 1)
+    assert not worker.draft_kv.references
+    assert worker.draft_allocator.available_size() == 512
+
+
+def test_mixed_batch_drops_completed_branch_before_main_bonus_step(monkeypatch):
+    worker = bare_worker()
+    worker.use_split_steps = True
+    state = worker.requests["r"]
+    branch = DraftNode(DraftStream([10, 99], 4))
+    state.branches[0, 99] = branch
+    state.plan([11, 12, 13])
+    state.branches[0, 99] = branch
+    monkeypatch.setattr(state, "prepare_branches", lambda capacity: 0)
+    batches = []
+
+    def predict(draft, batch, previous=None):
+        batches.append(tuple(batch.req_pool_indices[: batch.real_bs]))
+        if previous is None:
+            ends = (
+                np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+                if batch.extend_seq_lens is not None
+                else np.arange(batch.real_bs)
+            )
+            tokens = batch.input_ids[ends] + 1
+        else:
+            tokens = previous[:, 0] + 1
+        return np.stack([tokens, tokens + 100], axis=1), 0
+
+    monkeypatch.setattr(module, "_predict_step_async", predict)
+    worker.producer = threading.Thread(target=worker._produce)
+    worker.producer.start()
+    try:
+        with worker.condition:
+            assert worker.condition.wait_for(
+                lambda: state.active.stream.ahead == 4 and branch.stream.ahead == 3, timeout=5
+            )
+            active_row, branch_row = state.active.req_pool_idx, branch.req_pool_idx
+            assert batches == [(active_row, branch_row)] * 3 + [(active_row,)]
+            assert list(state.active.stream.candidates) == [11, 12, 13, 14]
+            assert list(branch.stream.candidates) == [100, 101, 102]
+    finally:
+        worker.close()
+    assert not worker.draft_kv.references
+    assert worker.draft_allocator.available_size() == 512

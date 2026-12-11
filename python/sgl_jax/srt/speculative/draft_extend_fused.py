@@ -930,6 +930,61 @@ def _map_eagle3_token_ids(token_ids, hot_token_ids):
     return hot_token_ids[token_ids]
 
 
+def _build_standalone_draft_step(candidate_ranker):
+    """Fuse metadata, one full-model forward and ranking, with a device token handoff.
+
+    SSD owns the launch boundary between steps. Serial/EAGLE3 retain their
+    fused recurrence; both paths use the same attention metadata builders.
+    """
+
+    @partial(jax.jit, donate_argnames=["memory_pools"], static_argnames=["model_state_def"])
+    @jax.named_scope("standalone/ssd/draft/step")
+    def standalone_draft_step(
+        model_def,
+        model_state_def,
+        model_leaves,
+        forward_batch,
+        memory_pools,
+        logits_metadata,
+        previous_ranked,
+    ):
+        state = jax.tree_util.tree_unflatten(model_state_def, model_leaves)
+        model = nnx.merge(model_def, state)
+        backend = forward_batch.attn_backend
+        if previous_ranked is not None:
+            # The future is passed directly from the preceding dispatch. No
+            # device_get or Host->Device token round trip is needed to launch.
+            with jax.named_scope("device_token_handoff"):
+                forward_batch.input_ids = jnp.where(
+                    forward_batch.seq_lens > 0, previous_ranked[:, 0], 0
+                )
+        decode = forward_batch.forward_mode.is_decode()
+        with jax.named_scope("decode_token" if decode else "extend_prefix"):
+            if decode:
+                backend.forward_metadata = _make_eagle3_decode_metadata(
+                    backend.forward_metadata,
+                    forward_batch.seq_lens,
+                    forward_batch.seq_lens,
+                    page_size=backend.page_size,
+                    dp_size=1,
+                )
+            else:
+                backend.forward_metadata = _make_draft_extend_metadata(
+                    backend.forward_metadata,
+                    forward_batch.seq_lens,
+                    forward_batch.seq_lens,
+                    query_lens=forward_batch.extend_seq_lens,
+                    page_size=backend.page_size,
+                    dp_size=1,
+                )
+            output, updates, _, _ = model(forward_batch, memory_pools, logits_metadata)
+            with jax.named_scope("select_candidates"):
+                ranked = candidate_ranker(output.next_token_logits)
+        return ranked, updates
+
+    return standalone_draft_step
+
+
 def _build_eagle3_recurrent_draft_extend(
     num_steps: int,
     topk: int,

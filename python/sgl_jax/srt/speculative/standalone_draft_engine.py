@@ -195,63 +195,37 @@ def _predict(worker, batch, top_k=1):
     return np.asarray(jax.device_get(ids)), misses
 
 
-@partial(jax.profiler.annotate_function, name="standalone/ssd/draft/prepare_and_submit_recurrent")
-def _predict_recurrent_async(worker, batch, allocated_lens, steps):
-    """Use the shared EAGLE3 recurrence for an independent SSD Draft batch."""
+@partial(jax.profiler.annotate_function, name="standalone/ssd/draft/submit_step")
+def _predict_step_async(worker, batch, previous_ranked=None):
+    """Dispatch exactly one forward, optionally consuming a previous device future."""
     from sgl_jax.srt.speculative.draft_extend_fused import (
-        _build_eagle3_recurrent_draft_extend,
+        _build_standalone_draft_step,
         _count_pjit_cpp_cache_miss,
         _make_forward_batch,
-        _prepare_device_array,
         _prepare_logits_metadata,
     )
-    from sgl_jax.srt.speculative.eagle_info import EagleDraftInput
 
     runner = worker.model_runner
-    batch.forward_mode = ForwardMode.EXTEND
-    if batch.extend_seq_lens is None:
-        batch.extend_seq_lens = (batch.seq_lens > 0).astype(np.int32)
-        batch.extend_prefix_lens = np.maximum(batch.seq_lens - 1, 0)
-        batch.logits_indices = np.arange(len(batch.seq_lens), dtype=np.int32)
-    batch.capture_hidden_mode = CaptureHiddenMode.FULL
-    batch.spec_info_padded = EagleDraftInput()
     runner.attn_backend.forward_metadata = runner.attn_backend.get_eagle_base_metadata(batch)
     forward = _make_forward_batch(batch, runner)
     metadata = _prepare_logits_metadata(batch, worker.mesh, include_accept_lens=False)
-    data = NamedSharding(worker.mesh, P("data"))
-    if not hasattr(worker, "_ssd_recurrent"):
-        worker._ssd_recurrent = _build_eagle3_recurrent_draft_extend(
-            steps,
-            1,
-            standalone=True,
-            bootstrap=True,
-            candidate_ranker=lambda logits: _draft_topk(logits, worker.mesh, 2),
+    if not hasattr(worker, "_ssd_step"):
+        worker._ssd_step = _build_standalone_draft_step(
+            lambda logits: _draft_topk(logits, worker.mesh, 2)
         )
     with jax.set_mesh(worker.mesh), _count_pjit_cpp_cache_miss() as count:
-        _, chain, updates, _ = worker._ssd_recurrent(
+        ranked, updates = worker._ssd_step(
             runner._model_def,
             runner._model_state_def,
             tuple(runner.model_state_leaves),
             forward,
             runner.memory_pools,
             metadata,
-            None,
-            _prepare_device_array(batch.logits_indices, data),
-            forward.seq_lens,
-            _prepare_device_array(allocated_lens, data),
-            forward.input_ids,
-            forward.seq_lens,
-            None,
-            None,
-            None,
-            None,
-            num_steps=steps,
-            update_relay=False,
-            dp_size=1,
+            previous_ranked,
         )
     runner.memory_pools.replace_all(updates)
-    chain.copy_to_host_async()
-    return chain, count()
+    ranked.copy_to_host_async()
+    return ranked, count()
 
 
 @partial(jax.jit, donate_argnums=(0,))
@@ -308,7 +282,7 @@ class _DraftEngine:
         self.draft_tokens = args.speculative_num_draft_tokens - 1
         lengths = args.speculative_ssd_branch_accept_lengths
         self.branch_accept_lengths = tuple(lengths) if lengths is not None else None
-        self.use_recurrent = self.mode == "ssd"
+        self.use_split_steps = self.mode == "ssd"
         self.requests: dict[RequestKey, DraftRequest] = {}
         self.stats: Counter[str] = Counter()
         self.condition = threading.Condition()
@@ -370,8 +344,8 @@ class _DraftEngine:
         self.prefill_chunk = min(256, token_buckets[-1])
         if not args.disable_precompile:
             self._precompile_draft()
-            if self.use_recurrent:
-                self._precompile_recurrent()
+            if self.use_split_steps:
+                self._precompile_step_handoff()
         logger.info(
             "STANDALONE target devices=%s, draft devices=%s",
             sorted(args.device_indexes or []),
@@ -428,7 +402,10 @@ class _DraftEngine:
                         slots,
                         decode=count is None,
                     )
-                    _predict(self.draft, work, top_k=top_k)
+                    if self.use_split_steps:
+                        jax.block_until_ready(_predict_step_async(self.draft, work)[0])
+                    else:
+                        _predict(self.draft, work, top_k=top_k)
                 finally:
                     for node in nodes:
                         self.draft_kv.free(node)
@@ -436,44 +413,37 @@ class _DraftEngine:
                     "STANDALONE Draft warmed bs=%d tokens=%s", batch_size, count or batch_size
                 )
 
-    @partial(jax.profiler.annotate_function, name="standalone/ssd/draft/precompile_recurrent")
-    def _precompile_recurrent(self) -> None:
-        """Compile fixed-width decode chains before asynchronous serving."""
-        tokens, buckets, _ = self.draft.get_precompile_paddings()
-        steps = min(self.capacity, self.draft_tokens + 1)
+    @partial(jax.profiler.annotate_function, name="standalone/ssd/draft/precompile_step_handoff")
+    def _precompile_step_handoff(self) -> None:
+        """Warm device-to-device continuations for each stable batch bucket."""
+        _, buckets, _ = self.draft.get_precompile_paddings()
         for batch_size in buckets:
-            for width in [1, 2] if 2 * batch_size <= tokens[0] else [1]:
-                nodes = [DraftNode(DraftStream([], self.capacity)) for _ in range(batch_size)]
-                try:
-                    for node in nodes:
-                        if not self.draft_kv.initialize(node):
-                            raise RuntimeError("Insufficient Draft rows for recurrent precompile")
-                    inputs = [[0] * width for _ in nodes]
+            nodes = [DraftNode(DraftStream([], self.capacity)) for _ in range(batch_size)]
+            pending = None
+            try:
+                for node in nodes:
+                    if not self.draft_kv.initialize(node):
+                        raise RuntimeError("Insufficient Draft rows for step precompile")
+                for position in range(2):
+                    inputs = [[0] for _ in nodes]
                     slots = self.draft_kv.allocate(nodes, inputs)
-                    extra = self.draft_kv.allocate(nodes, [[0] * (steps - 1) for _ in nodes])
-                    if slots is None or extra is None:
-                        raise RuntimeError("Insufficient Draft KV for recurrent precompile")
+                    if slots is None:
+                        raise RuntimeError("Insufficient Draft KV for step precompile")
                     work = _worker_batch(
                         self.draft,
                         0,
                         np.array([node.req_pool_idx for node in nodes], dtype=np.int32),
-                        np.zeros(batch_size, dtype=np.int32),
+                        np.full(batch_size, position, dtype=np.int32),
                         inputs,
                         slots,
-                        decode=width == 1,
-                        allocated_ends=[width + steps - 1] * batch_size,
+                        decode=True,
                     )
-                    pending, _ = _predict_recurrent_async(
-                        self.draft,
-                        work,
-                        np.full(batch_size, width + steps - 1, dtype=np.int32),
-                        steps,
-                    )
+                    pending, _ = _predict_step_async(self.draft, work, pending)
+            finally:
+                if pending is not None:
                     jax.block_until_ready(pending)
-                finally:
-                    for node in nodes:
-                        self.draft_kv.free(node)
-                logger.info("SSD recurrent Draft warmed bs=%d steps=%d", batch_size, steps)
+                self.draft_kv.free_many(nodes)
+            logger.info("SSD single-step handoff warmed bs=%d", batch_size)
 
     @partial(jax.profiler.annotate_function, name="standalone/draft/open_request")
     def open(self, request_key: RequestKey, prefix: Sequence[int]) -> None:
@@ -688,18 +658,27 @@ class _DraftEngine:
                     ancestor = ancestor.source
         return live
 
+    def _candidate_limit(self, state: DraftRequest, node: DraftNode) -> int:
+        # A branch already knows its recovery/bonus token: three forwards
+        # produce the next three candidates. Only the active path needs an
+        # extra prediction to construct its all-accepted outcome branch.
+        limit = self.draft_tokens
+        if node is state.active:
+            window = len(state.window) if state.window is not None else self.draft_tokens
+            lengths = state.branch_accept_lengths
+            if lengths is None or window in lengths:
+                limit = max(limit, window + 1)
+        return min(self.capacity, limit)
+
     def _prepare_next_decode(self, selected: Sequence[DraftSelection]) -> _PreparedDraft | None:
         """Prepare only rows whose next input is the pending forward's prediction."""
         continuation = []
         with self.condition:
             for request_key, state, node, end, position in selected:
-                limit = (
-                    len(state.window) + 1
-                    if node is state.active and state.window is not None
-                    else self.draft_tokens + 1
-                )
+                limit = self._candidate_limit(state, node)
                 if (
-                    self.requests.get(request_key) is state
+                    not self.stopping
+                    and self.requests.get(request_key) is state
                     and node in state.nodes()
                     and end == position
                     and position == len(node.stream.committed) + node.stream.ahead
@@ -729,6 +708,82 @@ class _DraftEngine:
             self.draft_kv.cancel(nodes, starts, [1] * len(nodes))
             raise
         return _PreparedDraft(continuation, work, starts)
+
+    def _run_split_steps(self, selected: list[DraftSelection], work: ModelWorkerBatch) -> None:
+        """Queue at most one continuation while collecting/publishing the current step.
+
+        Keep the cohort stable within this short pipeline. If any row retires or
+        finishes its candidate budget, drain and let the scheduler compact the
+        next batch. This avoids executing masked dead rows or compiling every
+        possible pair of source/destination batch buckets for a token gather.
+        """
+        started = time.perf_counter()
+        self.producer_phase = "forward"
+        pending, misses = _predict_step_async(self.draft, work)
+        for depth in range(self.draft_tokens + 1):
+            following = None
+            next_pending = None
+            try:
+                try:
+                    with jax.profiler.TraceAnnotation(
+                        "standalone/ssd/draft/prepare_next", step=depth
+                    ):
+                        if depth < self.draft_tokens:
+                            following = self._prepare_next_decode(selected)
+                        if following is not None:
+                            with self.condition:
+                                valid = (
+                                    not self.stopping
+                                    and following.nodes == [item[2] for item in selected]
+                                    and all(
+                                        self.requests.get(key) is state
+                                        and node in state.nodes()
+                                        and position
+                                        == len(node.stream.committed) + node.stream.ahead
+                                        for key, state, node, _end, position in selected
+                                    )
+                                )
+                            if not valid:
+                                following.cancel(self.draft_kv)
+                                following = None
+                                self.stats["draft_prepared_discarded"] += 1
+                        if following is not None:
+                            # Submit before waiting for the current token on Host.
+                            # KV futures from the prior call enforce device order.
+                            next_started = time.perf_counter()
+                            next_pending, next_misses = _predict_step_async(
+                                self.draft, following.work, pending
+                            )
+                            for node in following.nodes:
+                                # Claim the reserved slot, then fill its input ID
+                                # immediately after collecting the preceding step.
+                                node.processed.append(0)
+                            self.stats["draft_step_handoffs"] += 1
+                finally:
+                    with jax.profiler.TraceAnnotation(
+                        "standalone/ssd/draft/collect_step", step=depth
+                    ):
+                        self.producer_phase = "collect"
+                        predictions = np.asarray(jax.device_get(pending))
+                        if next_pending is not None:
+                            assert following is not None
+                            for node, ranked in zip(following.nodes, predictions):
+                                node.processed[-1] = int(ranked[0])
+                self._accept_step(selected, predictions, misses, started)
+            except Exception:
+                # A queued continuation still owns its KV even if host-side
+                # publication/preparation fails. Drain it before the outer loop
+                # marks these nodes failed and permits page reclamation.
+                if next_pending is not None:
+                    jax.block_until_ready(next_pending)
+                elif following is not None:
+                    following.cancel(self.draft_kv)
+                raise
+            if next_pending is None:
+                return
+            assert following is not None
+            selected = following.selected
+            pending, misses, started = next_pending, next_misses, next_started
 
     def _produce(self) -> None:
         owned: set[DraftNode] = set()
@@ -765,7 +820,7 @@ class _DraftEngine:
                         if depth >= len(nodes):
                             continue
                         node = nodes[depth]
-                        limit = min(self.capacity, self.draft_tokens + 1)
+                        limit = self._candidate_limit(state, node)
                         if node.failed or node.stream.ahead >= limit:
                             continue
                         if len(selected) >= self.draft_batch_limit or budget == 0:
@@ -812,22 +867,6 @@ class _DraftEngine:
 
             nodes = [item[2] for item in selected]
             starts = np.array([len(node.processed) for node in nodes], dtype=np.int32)
-            steps = 1
-            chain_width = min(self.capacity, self.draft_tokens + 1)
-            if (
-                getattr(self, "use_recurrent", False)
-                and (
-                    all(len(ids) == 1 for ids in inputs)
-                    or sum(map(len, inputs)) <= self.draft.get_precompile_paddings()[0][0]
-                )
-                and all(
-                    end == position
-                    and node.stream.ahead + chain_width <= self.capacity
-                    and end + chain_width - 1 <= self.draft.max_req_len
-                    for _, _, node, end, position in selected
-                )
-            ):
-                steps = chain_width
             try:
                 with jax.profiler.TraceAnnotation("standalone/ssd/draft/prepare_batch"):
                     copies = getattr(self, "pending_page_copies", [])
@@ -866,12 +905,6 @@ class _DraftEngine:
                         slots = self.draft_kv.allocate(nodes, inputs)
                         if slots is None:
                             raise RuntimeError("Draft KV exhausted")
-                        if steps > 1:
-                            extra = self.draft_kv.allocate(
-                                nodes, [[0] * (steps - 1) for _ in nodes]
-                            )
-                            if extra is None:
-                                steps = 1
                         rows = np.array([node.req_pool_idx for node in nodes], dtype=np.int32)
                         work = _worker_batch(
                             self.draft,
@@ -883,34 +916,21 @@ class _DraftEngine:
                             decode=all(len(ids) == 1 for ids in inputs),
                             allocated_ends=[len(node.processed) for node in nodes],
                         )
+                if getattr(self, "use_split_steps", False):
+                    self._run_split_steps(selected, work)
+                    continue
                 started = time.perf_counter()
                 self.producer_phase = "forward"
                 with jax.profiler.TraceAnnotation("standalone/ssd/draft/submit", rows=len(nodes)):
-                    if steps > 1:
-                        allocated = _pad(
-                            [len(node.processed) for node in nodes], len(work.seq_lens)
-                        )
-                        pending, misses = _predict_recurrent_async(
-                            self.draft, work, allocated, steps
-                        )
-                        self.stats["draft_recurrent_batches"] += 1
-                    else:
-                        pending, misses = _predict_async(self.draft, work, top_k=2)
+                    pending, misses = _predict_async(self.draft, work, top_k=2)
                 try:
                     with jax.profiler.TraceAnnotation("standalone/ssd/draft/prepare_next"):
-                        if not getattr(self, "use_recurrent", False):
-                            prepared = self._prepare_next_decode(selected)
+                        prepared = self._prepare_next_decode(selected)
                 finally:
-                    # Always drain submitted work before permitting KV reclamation,
-                    # including when host preparation raises an exception.
+                    # Drain before permitting KV reclamation, even if preparation fails.
                     with jax.profiler.TraceAnnotation("standalone/ssd/draft/collect"):
                         self.producer_phase = "collect"
                         predictions = np.asarray(jax.device_get(pending))
-                        if steps == 1:
-                            predictions = predictions[:, None, :]
-                        for node, ranked in zip(nodes, predictions):
-                            if steps > 1:
-                                node.processed[-(steps - 1) :] = ranked[:-1, 0].tolist()
             except Exception:
                 logger.exception("SSD draft batch failed")
                 if prepared is not None:
@@ -930,65 +950,59 @@ class _DraftEngine:
                     self.publish(request_key, round_id, (), False, True)
                 continue
 
-            with jax.profiler.TraceAnnotation("standalone/ssd/draft/accept_predictions"):
-                publications = []
-                branch_publications = []
-                with self.condition:
-                    for (request_key, state, node, end, position), ranked in zip(
-                        selected, predictions
-                    ):
-                        current = self.requests.get(request_key)
-                        if current is not state:
+            self._accept_step(selected, predictions, misses, started)
+
+    def _accept_step(self, selected, predictions, misses, started) -> None:
+        with jax.profiler.TraceAnnotation("standalone/ssd/draft/accept_predictions"):
+            publications = []
+            branch_publications = []
+            with self.condition:
+                for (request_key, state, node, end, position), tokens in zip(selected, predictions):
+                    current = self.requests.get(request_key)
+                    if current is not state:
+                        self.stats["draft_discarded"] += 1
+                        continue
+                    node.predictions[end] = tuple(int(token) for token in tokens)
+                    if end == position:
+                        if node.stream.publish(0, position, int(tokens[0])):
+                            self.stats["draft_published"] += 1
+                        else:
                             self.stats["draft_discarded"] += 1
+                    if node not in state.nodes():
+                        self.stats["draft_discarded"] += 1
+                        if not state.rebase_inflight(node):
                             continue
-                        for depth, tokens in enumerate(ranked):
-                            node.predictions[end + depth] = tuple(int(token) for token in tokens)
-                            if end == position:
-                                if node.stream.publish(0, position + depth, int(tokens[0])):
-                                    self.stats["draft_published"] += 1
-                                else:
-                                    self.stats["draft_discarded"] += 1
-                        if node not in state.nodes():
-                            self.stats["draft_discarded"] += 1
-                            if not state.rebase_inflight(node):
-                                continue
-                            self.stats["draft_rebased_inflight"] += 1
-                            node = state.active
-                        if (
-                            end == position
-                            and node is state.active
-                            and not node.external_candidates
-                        ):
-                            publications.append(
-                                (
-                                    request_key,
-                                    state.round_id,
-                                    tuple(islice(node.stream.candidates, self.draft_tokens)),
-                                )
+                        self.stats["draft_rebased_inflight"] += 1
+                        node = state.active
+                    if end == position and node is state.active and not node.external_candidates:
+                        publications.append(
+                            (
+                                request_key,
+                                state.round_id,
+                                tuple(islice(node.stream.candidates, self.draft_tokens)),
                             )
-                        elif end == position and node is not state.active:
-                            branch_publications.append(
-                                (
-                                    request_key,
-                                    state.round_id,
-                                    tuple(
-                                        node.stream.committed[len(state.active.stream.committed) :]
-                                    ),
-                                    tuple(islice(node.stream.candidates, self.draft_tokens)),
-                                )
+                        )
+                    elif end == position and node is not state.active:
+                        branch_publications.append(
+                            (
+                                request_key,
+                                state.round_id,
+                                tuple(node.stream.committed[len(state.active.stream.committed) :]),
+                                tuple(islice(node.stream.candidates, self.draft_tokens)),
                             )
-                    self.stats["draft_forwards"] += steps
-                    self.stats["draft_rows"] += len(nodes) * steps
-                    self.stats["draft_max_batch"] = max(self.stats["draft_max_batch"], len(nodes))
-                    self.stats["draft_compile_misses"] += misses
-                    self.stats["draft_forward_us"] += int((time.perf_counter() - started) * 1e6)
-                    self.condition.notify_all()
-            with jax.profiler.TraceAnnotation("standalone/ssd/draft/publish_candidates"):
-                for request_key, round_id, candidates in publications:
-                    self.publish(request_key, round_id, candidates, False, False)
-                for publication in branch_publications:
-                    self.publish_branch(*publication)
-                    self.stats["eager_branch_publications"] += 1
+                        )
+                self.stats["draft_forwards"] += 1
+                self.stats["draft_rows"] += len(selected)
+                self.stats["draft_max_batch"] = max(self.stats["draft_max_batch"], len(selected))
+                self.stats["draft_compile_misses"] += misses
+                self.stats["draft_forward_us"] += int((time.perf_counter() - started) * 1e6)
+                self.condition.notify_all()
+        with jax.profiler.TraceAnnotation("standalone/ssd/draft/publish_candidates"):
+            for request_key, round_id, candidates in publications:
+                self.publish(request_key, round_id, candidates, False, False)
+            for publication in branch_publications:
+                self.publish_branch(*publication)
+                self.stats["eager_branch_publications"] += 1
 
     def snapshot(self) -> dict[str, Any]:
         with self.condition:

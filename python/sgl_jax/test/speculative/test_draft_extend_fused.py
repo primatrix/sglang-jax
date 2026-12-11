@@ -369,3 +369,81 @@ def test_standalone_recurrent_positions_and_page_boundary(
     assert chain.shape == ((2, 3, 2) if ranked else (2, 3))
     if ranked:
         assert int(chain[0, 0, 0]) == first + (prefix_width - 1 if bootstrap else accepted)
+
+
+@pytest.mark.parametrize("prefix_width", [1, 3])
+def test_split_draft_jits_handoff_tokens_and_kv_across_page_boundary(monkeypatch, prefix_width):
+    from types import SimpleNamespace
+
+    import jax.numpy as jnp
+
+    from sgl_jax.srt.layers.logits_processor import LogitsMetadata
+    from sgl_jax.srt.model_executor.forward_batch_info import (
+        CaptureHiddenMode,
+        ForwardMode,
+    )
+    from sgl_jax.srt.speculative import draft_extend_fused as fused
+
+    def model(batch, kv, logits):
+        decode = batch.forward_mode.is_decode()
+        indices = jnp.arange(2) if decode else logits.logits_indices
+        token = batch.input_ids[indices]
+        position = batch.positions[indices]
+        valid = batch.seq_lens > 0
+        # Sequential KV updates must retain earlier steps across JIT calls.
+        kv = kv.at[jnp.where(valid, position, 0)].add(jnp.where(valid, token, 0))
+        scores = jax.nn.one_hot((token + 1) % 32, 32)
+        return (
+            SimpleNamespace(next_token_logits=scores),
+            (kv, batch.positions, batch.attn_backend.forward_metadata),
+            None,
+            None,
+        )
+
+    monkeypatch.setattr(fused.nnx, "merge", lambda *_: model)
+    body = fused._build_standalone_draft_step(
+        lambda logits: jax.lax.top_k(logits, 2)[1]
+    ).__wrapped__
+
+    @jax.jit
+    def step(seq_lens, previous, kv):
+        decode = previous is not None or prefix_width == 1
+        width = 1 if decode else prefix_width
+        mode = ForwardMode.DECODE if decode else ForwardMode.EXTEND
+        batch = SimpleNamespace(
+            input_ids=jnp.full(2 * width, 7, jnp.int32),
+            seq_lens=seq_lens,
+            positions=jnp.concatenate(
+                [seq_lens[:1] - width + jnp.arange(width), jnp.zeros(width, jnp.int32)]
+            ),
+            extend_seq_lens=None if decode else jnp.array([width, 0], jnp.int32),
+            forward_mode=mode,
+            attn_backend=SimpleNamespace(
+                page_size=4,
+                forward_metadata=FlashAttentionMetadata(page_indices=jnp.array([10, 11, 12, 13])),
+            ),
+        )
+        logits = LogitsMetadata(
+            forward_mode=mode,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            logits_indices=None if decode else jnp.array([width - 1, 0]),
+        )
+        return body(None, jax.tree.structure(None), [], batch, kv, logits, previous)
+
+    with jax.set_mesh(_explicit_mesh(1)):
+        kv = jnp.zeros(32, jnp.int32)
+        previous = None
+        for depth in range(4):
+            seq_len = 6 + prefix_width + depth
+            previous, (kv, positions, metadata) = step(
+                jnp.array([seq_len, 0], jnp.int32), previous, kv
+            )
+            assert int(previous[0, 0]) == 8 + depth
+            assert int(positions[0]) == (6 if depth == 0 else seq_len - 1)
+            np.testing.assert_array_equal(metadata.seq_lens, [seq_len, 0])
+            pages = (seq_len + 3) // 4
+            np.testing.assert_array_equal(metadata.page_indices[:pages], [10, 11, 12, 13][:pages])
+        np.testing.assert_array_equal(
+            np.asarray(kv)[6 + prefix_width - 1 : 6 + prefix_width + 3], [7, 8, 9, 10]
+        )
+        assert int(kv[0]) == 0

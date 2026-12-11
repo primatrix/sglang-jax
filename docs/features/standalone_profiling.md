@@ -7,7 +7,7 @@ not Python filenames. Existing model/layer scopes remain nested below them.
 ## Reading the timeline
 
 Host phases use `jax.profiler.TraceAnnotation` (or `annotate_function`). Device
-operations use `jax.named_scope` **inside** the shared JIT. Host `submit` measures
+operations use `jax.named_scope` **inside** each JIT. Host `submit` measures
 preparation and dispatch, not device completion. `collect` includes waiting for
 results. Neither scope inserts a synchronization just for profiling.
 
@@ -36,16 +36,37 @@ results. Neither scope inserts a synchronization just for profiling.
 | `standalone/draft/kv/release_batch` | Reclaim dead branches with one allocator free-list merge; nested `release_pages` retains per-node reference counting |
 | `standalone/ssd/draft/copy_kv` | Host dispatch of batched private tail-page copies |
 | `standalone/ssd/kv/copy_private_pages` | Device-side KV copies |
-| `standalone/ssd/draft/{submit,collect}` | Dispatch the chain and receive its predictions |
+| `standalone/ssd/draft/submit_step` | Prepare and dispatch one forward; the next step can consume its device token future |
+| `standalone/ssd/draft/prepare_next` | Reserve the next step's slots and prepare metadata while the current step runs |
+| `standalone/ssd/draft/collect_step` | Receive one step's predictions after submitting at most one continuation |
 | `standalone/ssd/draft/accept_predictions` | Validate request generation/prefix and retain useful in-flight results |
 | `standalone/ssd/draft/{publish_candidates,enqueue_candidates,enqueue_branch}` | Publish this round and predicted future branches |
-| `standalone/ssd/draft/recurrent` | SSD's use of the shared EAGLE3 recurrent executable |
+| `standalone/ssd/draft/step/{extend_prefix,decode_token}` | One independently dispatched model forward, with shared EAGLE3 attention metadata construction |
+| `standalone/ssd/draft/step/device_token_handoff` | Consume the preceding JIT's ranked token directly on device |
 
-Within a recurrent device scope, `extend_prefix` ingests the confirmed/repaired
-prefix; `decode_step_1`, `decode_step_2`, etc. are the unrolled predictions.
-`select_candidates` identifies ranking. These names do not split the JIT into
-separate dispatches. SSD still owns its asynchronous branch protocol; shared
-recurrent scopes do not mean its Target scheduler uses EAGLEWorker.
+Within the serial recurrent device scope, `extend_prefix` ingests the
+confirmed/repaired prefix; `decode_step_1`, `decode_step_2`, etc. remain unrolled
+inside one JIT. SSD instead dispatches one forward per JIT invocation, reusing
+the compiled decode executable across depths. `select_candidates` remains fused
+with each forward. Shared metadata builders do not mean SSD's Target scheduler
+uses EAGLEWorker.
+
+With three candidates per verification window, the active path predicts a
+fourth token only when needed to construct the all-accepted (`acc_len=3`) bonus
+branch. Once a branch's recovery/bonus token is known, **every branch**, including
+`acc_len=3`, needs three forwards to produce its next three candidates. Prefix
+repair/prefill can require additional batches. Omitting the all-accepted outcome
+also removes the active path's bonus-only forward.
+
+SSD queues at most one continuation before collecting and publishing the
+current step. Token and KV futures preserve device dependencies without a Host
+token round trip. Each boundary checks the latest Target outcome. Already
+submitted work drains before KV can be reclaimed. If any row retires or reaches
+its candidate limit, the pipeline drains and the scheduler compacts the next
+batch; completed branches do not run an extra masked forward alongside the
+active path. This boundary can still have a host dispatch gap and must be
+measured on TPU. `draft_step_handoffs` counts launches that consume device token
+futures; `draft_forward_us` sums per-step host-observed latency and can overlap.
 
 ## Capture and compare
 
