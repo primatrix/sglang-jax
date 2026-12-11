@@ -593,6 +593,9 @@ class Req:
             return
 
         if len(self.output_ids) >= self.sampling_params.max_new_tokens:
+            # A speculative step can cross the output budget. Keep the raw
+            # tokens for KV accounting, but bound detokenization and usage.
+            self.finished_len = self.sampling_params.max_new_tokens
             self.finished_reason = FINISH_LENGTH(length=self.sampling_params.max_new_tokens)
             return
 
