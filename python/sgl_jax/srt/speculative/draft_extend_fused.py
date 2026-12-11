@@ -929,6 +929,85 @@ def _map_eagle3_token_ids(token_ids, hot_token_ids):
     return hot_token_ids[token_ids]
 
 
+def _build_standalone_target_step():
+    """Use the framework's model/KV pytree directly for SSD greedy verification."""
+
+    @partial(jax.jit, donate_argnames=["memory_pools"], static_argnames=["model_state_def"])
+    @jax.named_scope("standalone/ssd/target/forward_and_select")
+    def standalone_target_step(
+        model_def,
+        model_state_def,
+        model_leaves,
+        forward_batch,
+        memory_pools,
+        logits_metadata,
+        packed_inputs=None,
+    ):
+        if packed_inputs is not None:
+            forward_batch, logits_metadata = _unpack_standalone_verify(
+                forward_batch, logits_metadata, packed_inputs
+            )
+        state = jax.tree_util.tree_unflatten(model_state_def, model_leaves)
+        model = nnx.merge(model_def, state)
+        output, updates, _, _ = model(forward_batch, memory_pools, logits_metadata)
+        with jax.named_scope("greedy_predictions"):
+            predictions = jnp.argmax(output.next_token_logits, axis=-1)
+        return predictions, updates
+
+    return standalone_target_step
+
+
+@jax.named_scope("standalone/ssd/target/unpack_metadata")
+def _unpack_standalone_verify(forward, logits, packed):
+    """Restore dynamic metadata using the same builders as EAGLE3."""
+    import copy
+
+    forward = copy.copy(forward)
+    logits = copy.copy(logits)
+    n, bs = forward.input_ids.shape[0], forward.seq_lens.shape[0]
+    offset = 0
+    for name, size in (
+        ("input_ids", n),
+        ("positions", n),
+        ("out_cache_loc", n),
+        ("seq_lens", bs),
+        ("req_pool_indices", bs),
+        ("extend_prefix_lens", bs),
+        ("extend_seq_lens", bs),
+    ):
+        value = packed[offset : offset + size]
+        offset += size
+        if not forward.forward_mode.is_decode() or not name.startswith("extend_"):
+            # A slice can drop an explicit size-one data axis on TPU. Match
+            # the framework metadata contract before attention's shard_map.
+            value = jax.sharding.reshard(value, jax.typeof(getattr(forward, name)).sharding)
+            setattr(forward, name, value)
+    if not forward.forward_mode.is_decode():
+        size = logits.logits_indices.shape[0]
+        logits.logits_indices = jax.sharding.reshard(
+            packed[offset : offset + size], jax.typeof(logits.logits_indices).sharding
+        )
+        offset += size
+        logits.extend_seq_lens = forward.extend_seq_lens
+    backend = forward.attn_backend = copy.copy(forward.attn_backend)
+    old = copy.copy(backend.forward_metadata)
+    old.page_indices = jax.sharding.reshard(packed[offset:], jax.typeof(old.page_indices).sharding)
+    if forward.forward_mode.is_decode():
+        backend.forward_metadata = _make_eagle3_decode_metadata(
+            old, forward.seq_lens, forward.seq_lens, page_size=backend.page_size, dp_size=1
+        )
+    else:
+        backend.forward_metadata = _make_draft_extend_metadata(
+            old,
+            forward.seq_lens,
+            forward.seq_lens,
+            query_lens=forward.extend_seq_lens,
+            page_size=backend.page_size,
+            dp_size=1,
+        )
+    return forward, logits
+
+
 def _build_standalone_draft_step(candidate_ranker):
     """Fuse metadata, one full-model forward and ranking, with a device token handoff.
 

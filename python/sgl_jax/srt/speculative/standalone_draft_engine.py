@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import os
 import threading
 import time
 from collections import Counter
@@ -189,7 +190,18 @@ def _predict_async(worker, batch, top_k=1, *, cache_metadata=False):
     if cache_metadata:
         from sgl_jax.srt.speculative.standalone_verify import prepare_cached_verify
 
-        batch, options = prepare_cached_verify(worker, batch)
+        fused = top_k == 1 and os.getenv("SGLANG_SSD_FUSED_VERIFY", "0") == "1"
+        batch, options = prepare_cached_verify(
+            worker,
+            batch,
+            packed=fused and os.getenv("SGLANG_SSD_PACKED_VERIFY", "0") == "1",
+        )
+        if options and fused:
+            from sgl_jax.srt.speculative.standalone_verify import predict_fused_verify
+
+            return predict_fused_verify(
+                worker, batch, options["logits_metadata"], options.get("packed_inputs")
+            )
     with jax.set_mesh(worker.mesh):
         logits, _, misses = worker.forward_batch_generation(batch, skip_sample=True, **options)
         if top_k == 1:

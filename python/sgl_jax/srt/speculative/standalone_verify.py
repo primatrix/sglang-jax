@@ -8,6 +8,8 @@ from functools import partial
 
 import jax
 import numpy as np
+from jax.sharding import NamedSharding
+from jax.sharding import PartitionSpec as P
 
 from sgl_jax.srt.layers.attention.flashattention_backend import FlashAttention
 from sgl_jax.srt.layers.attention.native_backend import NativeAttention
@@ -28,6 +30,7 @@ class VerifyMetadataCache:
 
     def __init__(self):
         self.arrays = {}
+        self.templates = {}
         self.stats = Counter()
 
     def upload(self, value, sharding, name=None):
@@ -97,8 +100,43 @@ class VerifyMetadataCache:
         prepared.forward_batch = forward
         return prepared, metadata, logits
 
+    @partial(jax.profiler.annotate_function, name="standalone/ssd/target/pack_metadata")
+    def prepare_packed(self, worker, batch):
+        """Upload changing integer inputs together; unpack inside the model JIT.
 
-def prepare_cached_verify(worker, batch):
+        The template holds only shapes/static model options. Every mutable
+        token, row, length, slot and page field is replaced inside the JIT.
+        """
+        key = (batch.forward_mode, len(batch.input_ids), len(batch.seq_lens), len(batch.cache_loc))
+        template = self.templates.get(key)
+        if template is None:
+            template = self.templates[key] = self.prepare(worker, batch)
+        prepared, metadata, logits = template
+        zero_rows = np.zeros_like(batch.seq_lens)
+        fields = [
+            batch.input_ids,
+            batch.positions,
+            batch.out_cache_loc,
+            batch.seq_lens,
+            batch.req_pool_indices,
+            zero_rows if batch.extend_prefix_lens is None else batch.extend_prefix_lens,
+            zero_rows if batch.extend_seq_lens is None else batch.extend_seq_lens,
+        ]
+        if not batch.forward_mode.is_decode():
+            fields.append(batch.logits_indices)
+        fields.append(
+            batch.cache_loc[:: worker.model_runner.attn_backend.page_size]
+            // worker.model_runner.attn_backend.page_size
+        )
+        packed = self.upload(
+            np.concatenate(fields).astype(np.int32, copy=False),
+            NamedSharding(worker.mesh, P("data")),
+            "packed_verify",
+        )
+        return prepared, metadata, logits, packed
+
+
+def prepare_cached_verify(worker, batch, *, packed=False):
     """Preserve the ordinary model-worker path for unsupported configurations."""
     runner = getattr(worker, "model_runner", None)
     if (
@@ -115,5 +153,41 @@ def prepare_cached_verify(worker, batch):
     cache = getattr(worker, "_standalone_verify_metadata_cache", None)
     if cache is None:
         cache = worker._standalone_verify_metadata_cache = VerifyMetadataCache()
+    if (
+        packed
+        and type(runner.attn_backend) is FlashAttention
+        and getattr(runner.attn_backend, "swa_index_mapping", None) is None
+    ):
+        prepared, attention, logits, packed_inputs = cache.prepare_packed(worker, batch)
+        return prepared, {
+            "forward_metadata": attention,
+            "logits_metadata": logits,
+            "packed_inputs": packed_inputs,
+        }
     prepared, attention, logits = cache.prepare(worker, batch)
     return prepared, {"forward_metadata": attention, "logits_metadata": logits}
+
+
+def predict_fused_verify(worker, batch, logits_metadata, packed_inputs=None):
+    """Submit a single forward/selection executable and return its token future."""
+    from sgl_jax.srt.speculative.draft_extend_fused import (
+        _build_standalone_target_step,
+        _count_pjit_cpp_cache_miss,
+    )
+
+    runner = worker.model_runner
+    if not hasattr(worker, "_ssd_target_step"):
+        worker._ssd_target_step = _build_standalone_target_step()
+    with jax.set_mesh(worker.mesh), _count_pjit_cpp_cache_miss() as count:
+        predictions, updates = worker._ssd_target_step(
+            runner._model_def,
+            runner._model_state_def,
+            tuple(runner.model_state_leaves),
+            batch.forward_batch,
+            runner.memory_pools,
+            logits_metadata,
+            packed_inputs,
+        )
+    runner.memory_pools.replace_all(updates)
+    predictions.copy_to_host_async()
+    return predictions, count()

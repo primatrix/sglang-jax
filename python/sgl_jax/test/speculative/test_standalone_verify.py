@@ -123,3 +123,81 @@ def test_cached_verify_falls_back_for_lora():
     prepared, options = prepare_cached_verify(worker, batch)
     assert prepared is batch and options == {}
     assert not hasattr(worker, "_standalone_verify_metadata_cache")
+
+
+@pytest.mark.parametrize("change", ["none", "page", "row_order", "length", "width", "tokens"])
+def test_packed_verify_restores_mutable_metadata_inside_jit(change):
+    from sgl_jax.srt.speculative.draft_extend_fused import _unpack_standalone_verify
+
+    worker, batch = worker_and_batch()
+    cache = VerifyMetadataCache()
+    with jax.set_mesh(worker.mesh):
+        old, old_attention, old_logits, old_packed = cache.prepare_packed(worker, batch)
+        old_tokens = np.asarray(old.forward_batch.input_ids).copy()
+        if change == "page":
+            batch.cache_loc[0] += 4
+        elif change == "row_order":
+            for field in ("req_pool_indices", "seq_lens", "extend_seq_lens", "extend_prefix_lens"):
+                values = getattr(batch, field)
+                values[:2] = values[:2][::-1]
+        elif change == "length":
+            batch.seq_lens[0] += 4
+            batch.positions += 4
+        elif change == "width":
+            batch.extend_seq_lens[:2] = [3, 2]
+        elif change == "tokens":
+            batch.input_ids[0] += 1
+            batch.out_cache_loc[0] += 4
+        prepared, _, logits, packed = cache.prepare_packed(worker, batch)
+        actual, actual_logits = jax.jit(_unpack_standalone_verify)(
+            prepared.forward_batch, logits, packed
+        )
+        expected, expected_attention, expected_logits = VerifyMetadataCache().prepare(worker, batch)
+        for field in (
+            "input_ids",
+            "seq_lens",
+            "out_cache_loc",
+            "positions",
+            "req_pool_indices",
+            "extend_prefix_lens",
+            "extend_seq_lens",
+        ):
+            assert_arrays_equal(getattr(actual, field), getattr(expected.forward_batch, field))
+        assert_arrays_equal(actual.attn_backend.forward_metadata, expected_attention)
+        assert_arrays_equal(actual_logits, expected_logits)
+        np.testing.assert_array_equal(old.forward_batch.input_ids, old_tokens)
+        assert prepared is old
+        assert packed is old_packed if change == "none" else packed is not old_packed
+
+
+def test_packed_single_row_keeps_explicit_sharding_inside_attention_call():
+    from jax.sharding import PartitionSpec as P
+
+    from sgl_jax.srt.speculative.draft_extend_fused import _unpack_standalone_verify
+
+    worker, _ = worker_and_batch()
+    batch = _worker_batch(
+        worker,
+        0,
+        np.array([2], np.int32),
+        np.array([3], np.int32),
+        [[10, 11, 12, 13]],
+        np.array([259, 260, 261, 262], np.int32),
+        verify_buckets=[4, 8, 16],
+    )
+    with jax.set_mesh(worker.mesh):
+        prepared, _, logits, packed = VerifyMetadataCache().prepare_packed(worker, batch)
+
+        @jax.jit
+        def checked(forward, logits, packed):
+            actual, _ = _unpack_standalone_verify(forward, logits, packed)
+            metadata = actual.attn_backend.forward_metadata
+            fields = (actual.seq_lens, metadata.seq_lens, metadata.cu_q_lens, metadata.page_indices)
+            return jax.shard_map(
+                lambda *values: values,
+                mesh=worker.mesh,
+                in_specs=(P("data"),) * len(fields),
+                out_specs=(P("data"),) * len(fields),
+            )(*fields)
+
+        checked(prepared.forward_batch, logits, packed)
