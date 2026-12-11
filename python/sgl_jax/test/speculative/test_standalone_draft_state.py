@@ -75,6 +75,46 @@ def test_fixed_fanout_includes_full_acceptance_bonus():
     assert request.branches[3, 14].stream.committed == [10, 11, 12, 13, 14]
 
 
+@pytest.mark.parametrize("accepted", [0, 1, 2, 3])
+def test_selected_branches_preserve_all_target_outcomes(accepted):
+    request = make_ssd_request()
+    request.branches.clear()
+    request.branch_accept_lengths = (2, 3)
+    assert request.prepare_branches(4) == 2
+    assert set(request.branches) == {(2, 113), (3, 14)}
+    old = request.active
+    recovery = (111, 112, 113, 14)[accepted]
+    key = (accepted, recovery)
+    branch = request.branches.get(key)
+    if branch is not None:
+        branch.stream.publish(0, len(branch.stream.committed), 80)
+    request.pending_outcome = key
+    output = [11, 12, 13][:accepted] + [recovery]
+    result = request.commit(output)
+    assert request.active.stream.committed == [10, *output]
+    if accepted in (2, 3):
+        assert result == "branch_ready_hits"
+        assert request.active is branch
+        assert list(request.active.stream.candidates) == [80]
+    else:
+        assert result == "branch_misses"
+        assert request.active.source is old
+        assert not request.active.stream.candidates
+    assert not request.branches
+
+
+def test_selected_branches_respect_shortened_or_mismatching_windows():
+    request = make_ssd_request()
+    request.branch_accept_lengths = (2, 3)
+    request.plan([11])
+    assert request.prepare_branches(4) == 0
+    request.plan([11, 99, 13])
+    assert request.prepare_branches(4) == 0
+    request.plan([11, 12])
+    assert request.prepare_branches(4) == 1
+    assert set(request.branches) == {(2, 13)}
+
+
 @pytest.mark.parametrize("count", [0, 1, 2, 3])
 def test_target_outcome_promotes_matching_branch_and_preserves_partial_draft(count):
     request = make_ssd_request()

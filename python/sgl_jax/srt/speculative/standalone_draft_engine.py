@@ -306,6 +306,8 @@ class _DraftEngine:
     ) -> None:
         self.capacity = args.speculative_standalone_buffer_tokens
         self.draft_tokens = args.speculative_num_draft_tokens - 1
+        lengths = args.speculative_ssd_branch_accept_lengths
+        self.branch_accept_lengths = tuple(lengths) if lengths is not None else None
         self.use_recurrent = self.mode == "ssd"
         self.requests: dict[RequestKey, DraftRequest] = {}
         self.stats: Counter[str] = Counter()
@@ -478,7 +480,8 @@ class _DraftEngine:
         with self.condition:
             if request_key not in self.requests:
                 self.requests[request_key] = DraftRequest(
-                    DraftNode(DraftStream(list(prefix), self.capacity))
+                    DraftNode(DraftStream(list(prefix), self.capacity)),
+                    branch_accept_lengths=self.branch_accept_lengths,
                 )
                 self.condition.notify_all()
 

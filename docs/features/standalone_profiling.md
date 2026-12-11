@@ -63,3 +63,16 @@ trailing profiler startup/flush time; they are **not MXU utilization**. Queue
 waits on a receiver thread can overlap useful work on the producer thread and
 must not be added to device idle time. Likewise, a `schedule` span can contain a
 nested `wait_for_work`; subtract the wait before interpreting scheduler CPU cost.
+
+## Selective SSD branch experiments
+
+`--speculative-ssd-branch-accept-lengths 2 3` precomputes only those two
+outcomes. The length counts accepted Draft tokens and excludes the Target
+bonus/recovery token; omitting the flag retains all outcomes. A skipped branch
+still commits the verified Target output, repairs the active prefix, and uses
+the existing n-gram fallback until neural candidates are ready. It does not
+skip Target verification or force n-gram tokens when a neural continuation is ready.
+
+Compare `accepted_draft_length_*` and `verified_requests` counters with Draft
+rows, neural candidate fraction, throughput and the profile's padded batch
+shapes. A lower branch count need not produce a lower compiled batch bucket.

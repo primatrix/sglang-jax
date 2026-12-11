@@ -455,6 +455,10 @@ class StandaloneWorker:
             with self.condition:
                 self.stats["verify_steps"] += 1
                 self.stats["verified_candidates"] += sum(map(len, candidates))
+                self.stats["verified_requests"] += len(accepted)
+                for count in accepted:
+                    # Unlike framework accept_length, this excludes Target's bonus.
+                    self.stats[f"accepted_draft_length_{count}"] += 1
         return work.bid, outputs, accepted, widths, misses
 
     @partial(jax.profiler.annotate_function, name="standalone/ssd/target/trim_rejected_kv")

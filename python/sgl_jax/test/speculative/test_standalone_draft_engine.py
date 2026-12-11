@@ -107,6 +107,7 @@ def bare_worker(mode="ssd"):
     worker.stats = Counter()
     worker.capacity = 4
     worker.draft_tokens = 3
+    worker.branch_accept_lengths = None
     worker.prefill_chunk = 32
     worker.draft_batch_limit = 16
     worker.draft_token_limit = 64
@@ -511,6 +512,13 @@ def test_standalone_checks_serial_shared_mesh_and_ssd_disjoint_mesh(monkeypatch)
     with pytest.raises(ValueError, match="verify width"):
         args.check_standalone_draft_args()
     args.speculative_num_draft_tokens = 4
+    args.speculative_ssd_branch_accept_lengths = [2, 3]
+    args.check_standalone_draft_args()
+    for lengths in ([], [-1], [4], [2, 2]):
+        args.speculative_ssd_branch_accept_lengths = lengths
+        with pytest.raises(ValueError, match="unique and within"):
+            args.check_standalone_draft_args()
+    args.speculative_ssd_branch_accept_lengths = None
     args.speculative_draft_device_indexes = None
     with pytest.raises(ValueError, match="disjoint TP mesh"):
         args.check_standalone_draft_args()

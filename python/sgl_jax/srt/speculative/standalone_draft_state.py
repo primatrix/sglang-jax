@@ -58,6 +58,7 @@ class DraftRequest:
     branches: dict[BranchKey, DraftNode] = field(default_factory=dict)
     window: tuple[int, ...] | None = None
     pending_outcome: BranchKey | None = None
+    branch_accept_lengths: tuple[int, ...] | None = None
 
     def plan(self, candidates: Sequence[int]) -> None:
         window = tuple(candidates)
@@ -76,6 +77,11 @@ class DraftRequest:
         for accepted in range(len(self.window) + 1):
             if own_candidates[:accepted] != self.window[:accepted]:
                 break
+            if (
+                self.branch_accept_lengths is not None
+                and accepted not in self.branch_accept_lengths
+            ):
+                continue
             if accepted in existing:
                 continue
             ranked = self.active.predictions.get(len(prefix) + accepted, ())

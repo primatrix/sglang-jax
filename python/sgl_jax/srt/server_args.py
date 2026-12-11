@@ -235,6 +235,7 @@ class ServerArgs:
     speculative_standalone_mode: str = "serial"
     speculative_standalone_buffer_tokens: int = 32
     speculative_ssd_wait_ms: float = 0.0
+    speculative_ssd_branch_accept_lengths: list[int] | None = None
     speculative_num_steps: int = 4
     speculative_eagle_topk: int = 5
     speculative_num_draft_tokens: int = 4
@@ -1628,6 +1629,16 @@ class ServerArgs:
             help="Maximum queued standalone draft tokens per request.",
         )
         parser.add_argument(
+            "--speculative-ssd-branch-accept-lengths",
+            type=int,
+            nargs="+",
+            help=(
+                "SSD acceptance lengths to precompute (accepted Draft tokens, excluding "
+                "the Target bonus/recovery token). Default: all lengths. Other outcomes "
+                "use the normal active-prefix repair and n-gram fallback."
+            ),
+        )
+        parser.add_argument(
             "--speculative-ssd-wait-ms",
             type=float,
             default=ServerArgs.speculative_ssd_wait_ms,
@@ -2164,6 +2175,18 @@ class ServerArgs:
             )
         if not 0 <= self.speculative_ssd_wait_ms < float("inf"):
             raise ValueError("STANDALONE requires a finite non-negative SSD wait")
+        lengths = self.speculative_ssd_branch_accept_lengths
+        if lengths is not None:
+            if self.speculative_standalone_mode != "ssd":
+                raise ValueError("Branch acceptance lengths require SSD mode")
+            if (
+                not lengths
+                or len(set(lengths)) != len(lengths)
+                or any(not 0 <= length < self.speculative_num_draft_tokens for length in lengths)
+            ):
+                raise ValueError(
+                    "SSD branch acceptance lengths must be unique and within the verify window"
+                )
 
     def check_lora_server_args(self):
         """Validate and normalize LoRA-related server arguments."""
