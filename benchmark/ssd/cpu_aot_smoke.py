@@ -72,6 +72,58 @@ class CpuAotDraftStep:
         return self.dispatcher(*dynamic)
 
 
+def compile_cached_verify_shapes(worker):
+    """Check cached Target inputs against the stock path using real Qwen3/KV."""
+    pool, allocator = worker.get_memory_pool()
+    before = pool.available_size(), allocator.available_size()
+    cases = []
+    for bs in (1, 3, 16):
+        reqs = [SimpleNamespace(req_pool_idx=None) for _ in range(bs)]
+        rows = np.asarray(pool.alloc(reqs), np.int32)
+        widths = np.array([1 + i % 4 for i in range(bs)], np.int32)
+        slots = _allocate(pool, allocator, rows, np.zeros(bs, np.int32), widths)
+        assert slots is not None
+        try:
+            work = _worker_batch(
+                worker,
+                0,
+                rows,
+                np.zeros(bs, np.int32),
+                [list(range(10 + i, 10 + i + width)) for i, width in enumerate(widths)],
+                slots,
+                verify_buckets=[4, 8, 16, 32, 64],
+            )
+            reference, _ = _predict(worker, work)
+            reference_kv = [np.array(x) for x in jax.tree.leaves(worker.model_runner.memory_pools)]
+            actual, _ = _predict(worker, work, cache_metadata=True)
+            np.testing.assert_array_equal(actual, reference)
+            cache = worker._standalone_verify_metadata_cache
+            uploads = cache.stats["uploaded_arrays"]
+            again, _ = _predict(worker, work, cache_metadata=True)
+            assert cache.stats["uploaded_arrays"] == uploads
+            np.testing.assert_array_equal(again, reference)
+            for value, expected in zip(
+                jax.tree.leaves(worker.model_runner.memory_pools), reference_kv, strict=True
+            ):
+                np.testing.assert_array_equal(np.asarray(value), expected)
+            # A token mutation must invalidate only the changed Host input.
+            work.input_ids[0] += 1
+            changed, _ = _predict(worker, work, cache_metadata=True)
+            expected, _ = _predict(worker, work)
+            np.testing.assert_array_equal(changed, expected)
+            cases.append(
+                dict(
+                    bs=bs, token_match=True, kv_match=True, unchanged_uploads=0, mutation_match=True
+                )
+            )
+        finally:
+            for req, width in zip(reqs, widths, strict=True):
+                _trim(pool, allocator, req.req_pool_idx, 0, int(width))
+                pool.free(req)
+    assert before == (pool.available_size(), allocator.available_size())
+    return cases
+
+
 def compile_split_shapes(worker):
     """Compare padded steps and KV against ordinary forwards with compact rows."""
     pool, allocator = worker.get_memory_pool()
@@ -484,7 +536,7 @@ def persistent_reference(target, draft, template_req):
                 RequestKey("aot", req.rid, 1), committed.copy(), candidates=tuple(proposal)
             )
             harness.requests = {req.rid: state}
-            harness.transport = SimpleNamespace(send=lambda _message: None)
+            harness.transport = SimpleNamespace(send=lambda _message: None, is_alive=lambda: True)
             # Mirror the scheduler: reserve the newest anchor, which has no KV yet.
             assert target_length == len(committed) - 1
             assert (
@@ -594,6 +646,107 @@ def transport_lifecycle(args, target, tokenizer, template_req, mode):
         pool.free(req)
 
 
+def ssd_repair_lifecycles(args, target, tokenizer, template_req):
+    """Exercise real process repair and strict neural waits at BS1/4/16."""
+    process_args = copy.copy(args)
+    process_args.speculative_standalone_mode = "ssd"
+    process_args.speculative_ssd_wait_ms = 0
+    # Dummy weights predict token 0 on both models, so acc_len=3 is the
+    # actual outcome. Omit that branch to force active-prefix repair.
+    process_args.speculative_ssd_branch_accept_lengths = [2]
+    worker = StandaloneWorker(process_args, target, tokenizer)
+    pool, allocator = target.get_memory_pool()
+    before = pool.available_size(), allocator.available_size()
+    records = []
+    try:
+        for size in (1, 4, 16):
+            initial = worker.snapshot()
+            reqs = []
+            for i in range(size):
+                req = copy.copy(template_req)
+                req.rid = f"repair-{size}-{i}"
+                req.output_ids = []
+                req.req_pool_idx = None
+                req.seqlen = 1
+                req.finished = lambda: False
+                reqs.append(req)
+            rows = np.asarray(pool.alloc(reqs), np.int32)
+            assert (
+                _allocate(pool, allocator, rows, np.zeros(size, np.int32), np.ones(size, np.int32))
+                is not None
+            )
+            info = SimpleNamespace(
+                reqs=reqs,
+                input_ids=np.full(size, 10, np.int32),
+                seq_lens=np.ones(size, np.int32),
+                seq_lens_sum=size,
+                req_pool_indices=rows,
+            )
+            batch = SimpleNamespace(reqs_info=[info])
+            try:
+                for req in reqs:
+                    worker.open(req)
+                for round_id in range(2):
+                    if round_id:
+                        assert (
+                            _allocate(
+                                pool, allocator, rows, info.seq_lens.copy(), np.ones(size, np.int32)
+                            )
+                            is not None
+                        )
+                        info.seq_lens += 1
+                        info.seq_lens_sum += size
+                        info.input_ids = np.array([req.output_ids[-1] for req in reqs], np.int32)
+                        for req in reqs:
+                            req.seqlen = 1 + len(req.output_ids)
+                    verified = worker.verify(batch)
+                    assert verified is not None
+                    _, outputs, accepted, widths, _ = verified
+                    assert accepted == [3] * size
+                    assert outputs == [[0, 0, 0, 0]] * size
+                    for i, req in enumerate(reqs):
+                        previous = len(req.output_ids)
+                        req.output_ids.extend(outputs[i])
+                        worker.finish_verify(
+                            batch, i, len(outputs[i]), accepted[i], widths[i], outputs[i]
+                        )
+                        if round_id == 1:
+                            req.finished = lambda: True
+                        worker.commit(req, previous)
+                final = worker.snapshot()
+                assert final.get("ngram_candidates", 0) == initial.get("ngram_candidates", 0)
+                misses = final["draft"].get("branch_misses", 0) - initial["draft"].get(
+                    "branch_misses", 0
+                )
+                assert misses == size
+                assert final["model_candidates"] - initial.get("model_candidates", 0) == 6 * size
+                assert (
+                    final["ssd_neural_verify_batches"] - initial.get("ssd_neural_verify_batches", 0)
+                    == 2
+                )
+                records.append(
+                    dict(
+                        bs=size,
+                        rounds=2,
+                        repaired_branch_misses=misses,
+                        neural_candidates=6 * size,
+                        ngram_candidates=0,
+                        output_match=True,
+                        wait_us=final.get("ssd_neural_wait_us", 0)
+                        - initial.get("ssd_neural_wait_us", 0),
+                    )
+                )
+            finally:
+                for req, end in zip(reqs, info.seq_lens, strict=True):
+                    worker.discard(req)
+                    _trim(pool, allocator, req.req_pool_idx, 0, int(end))
+                    pool.free(req)
+        assert before == (pool.available_size(), allocator.available_size())
+        return records
+    finally:
+        worker.close()
+
+
 def run(directory):
     assert jax.default_backend() == "cpu" and len(jax.devices()) == 8
     directory.mkdir(parents=True, exist_ok=True)
@@ -650,6 +803,7 @@ def run(directory):
         external.draft._ssd_step = CpuAotDraftStep(external.draft)
         try:
             target_cases = compile_shapes(target, 1)
+            cached_verify_cases = compile_cached_verify_shapes(target)
             draft_cases = compile_shapes(external.draft, 2)
             split_cases = compile_split_shapes(external.draft)
             metadata_cases = decode_metadata_aot(external.draft, directory)
@@ -725,7 +879,7 @@ def run(directory):
             verifier.max_width = 64
             verifier.verify_buckets = [1, 2, 4, 8, 16, 32, 64]
             verifier.eligible = lambda _req: True
-            verifier.transport = SimpleNamespace(send=lambda _message: None)
+            verifier.transport = SimpleNamespace(send=lambda _message: None, is_alive=lambda: True)
             verifier.requests = {
                 req.rid: _TargetRequest(
                     RequestKey("aot", req.rid, 1),
@@ -810,12 +964,14 @@ def run(directory):
             mode: transport_lifecycle(external_args, target, tokenizer, req, mode)
             for mode in ("serial", "ssd")
         }
+        repair_lifecycles = ssd_repair_lifecycles(external_args, target, tokenizer, req)
         report = dict(
             backend="cpu",
             target_tp=4,
             draft_tp=2,
             config=config.to_dict(),
             target_cases=target_cases,
+            cached_verify_cases=cached_verify_cases,
             draft_cases=draft_cases,
             split_step_cases=split_cases,
             decode_metadata_cases=metadata_cases,
@@ -826,6 +982,7 @@ def run(directory):
             serial_lifecycle=serial_lifecycle,
             persistent_reference=persistent,
             transport_lifecycles=transport_lifecycles,
+            ssd_repair_lifecycles=repair_lifecycles,
             stats=ssd_stats,
             target_aot_executables=dump_executables(target, directory, "target"),
             draft_aot_executables=dump_executables(external.draft, directory, "draft"),

@@ -184,9 +184,14 @@ def _draft_topk(logits, mesh, count):
 
 
 @partial(jax.profiler.annotate_function, name="standalone/host/submit_model")
-def _predict_async(worker, batch, top_k=1):
+def _predict_async(worker, batch, top_k=1, *, cache_metadata=False):
+    options = {}
+    if cache_metadata:
+        from sgl_jax.srt.speculative.standalone_verify import prepare_cached_verify
+
+        batch, options = prepare_cached_verify(worker, batch)
     with jax.set_mesh(worker.mesh):
-        logits, _, misses = worker.forward_batch_generation(batch, skip_sample=True)
+        logits, _, misses = worker.forward_batch_generation(batch, skip_sample=True, **options)
         if top_k == 1:
             ids = jnp.argmax(logits.next_token_logits, axis=-1)
         else:
@@ -196,9 +201,10 @@ def _predict_async(worker, batch, top_k=1):
     return ids, misses
 
 
-def _predict(worker, batch, top_k=1):
-    ids, misses = _predict_async(worker, batch, top_k)
-    return np.asarray(jax.device_get(ids)), misses
+def _predict(worker, batch, top_k=1, *, cache_metadata=False):
+    ids, misses = _predict_async(worker, batch, top_k, cache_metadata=cache_metadata)
+    with jax.profiler.TraceAnnotation("standalone/host/collect_predictions"):
+        return np.asarray(jax.device_get(ids)), misses
 
 
 @dataclass
@@ -581,6 +587,14 @@ class _DraftEngine:
             self.stats["branches_created"] += state.prepare_branches(self.capacity)
             self.condition.notify_all()
 
+    @partial(jax.profiler.annotate_function, name="standalone/ssd/draft/receive_plan_batch")
+    def plan_batch(self, requests: Sequence[tuple[RequestKey, int, Sequence[int]]]) -> None:
+        # Do not wake the producer with only a prefix of this Target batch
+        # applied. plan() uses the same reentrant condition lock.
+        with self.condition:
+            for key, round_id, candidates in requests:
+                self.plan(key, round_id, candidates)
+
     def generate(
         self,
         request_key: RequestKey,
@@ -788,6 +802,21 @@ class _DraftEngine:
         continuation = []
         source_indices = []
         with self.condition:
+            selected_nodes = {item[2] for item in selected}
+            if any(
+                state.active not in selected_nodes
+                and not state.active.failed
+                and state.active.stream.ahead < self.draft_tokens
+                and len(state.active.stream.committed) + state.active.stream.ahead - 1
+                < self.draft.max_req_len
+                for state in self.requests.values()
+            ):
+                # A Target outcome may have replaced an in-flight branch with
+                # a repaired active path. Drain the already submitted forward
+                # and return to active-row-first scheduling instead of queuing
+                # more speculative work ahead of that missing proposal.
+                self.stats["draft_active_priority_yields"] += 1
+                return None
             for index, (request_key, state, node, end, position) in enumerate(selected):
                 limit = self._candidate_limit(state, node)
                 if (

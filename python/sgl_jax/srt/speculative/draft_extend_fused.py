@@ -1716,7 +1716,9 @@ def _prepare_device_array(value, sharding, name: str | None = None):
 
 
 @partial(jax.profiler.annotate_function, name="speculative/host/prepare_logits_metadata")
-def _prepare_logits_metadata(batch, mesh, *, include_accept_lens: bool = True):
+def _prepare_logits_metadata(
+    batch, mesh, *, include_accept_lens: bool = True, prepare_array=_prepare_device_array
+):
     from sgl_jax.srt.layers.logits_processor import LogitsMetadata
 
     if batch.forward_mode.is_target_verify():
@@ -1738,19 +1740,15 @@ def _prepare_logits_metadata(batch, mesh, *, include_accept_lens: bool = True):
         extend_return_logprob=False,
         extend_return_top_logprob=False,
         extend_token_ids_logprob=False,
-        extend_seq_lens=_prepare_device_array(
-            batch.extend_seq_lens, sharding, "logits.extend_seq_lens"
-        ),
-        logits_indices=_prepare_device_array(
-            batch.logits_indices, sharding, "logits.logits_indices"
-        ),
-        accept_lens=_prepare_device_array(accept_lens, sharding, "logits.accept_lens"),
+        extend_seq_lens=prepare_array(batch.extend_seq_lens, sharding, "logits.extend_seq_lens"),
+        logits_indices=prepare_array(batch.logits_indices, sharding, "logits.logits_indices"),
+        accept_lens=prepare_array(accept_lens, sharding, "logits.accept_lens"),
         extend_seq_lens_cpu=None,
         extend_logprob_start_lens_cpu=None,
         extend_logprob_pruned_lens_cpu=None,
         top_logprobs_nums=getattr(batch, "top_logprobs_nums", None),
         token_ids_logprobs=getattr(batch, "token_ids_logprobs", None),
-        extend_input_logprob_token_ids_device=_prepare_device_array(
+        extend_input_logprob_token_ids_device=prepare_array(
             getattr(batch, "extend_input_logprob_token_ids", None),
             sharding,
             "logits.extend_input_logprob_token_ids",
@@ -1759,7 +1757,7 @@ def _prepare_logits_metadata(batch, mesh, *, include_accept_lens: bool = True):
 
 
 @partial(jax.profiler.annotate_function, name="speculative/host/prepare_forward_batch")
-def _make_forward_batch(batch, model_runner):
+def _make_forward_batch(batch, model_runner, *, prepare_array=_prepare_device_array):
     from sgl_jax.srt.eplb.expert_location import get_global_expert_location_metadata
     from sgl_jax.srt.model_executor.forward_batch_info import ForwardBatch
 
@@ -1784,15 +1782,13 @@ def _make_forward_batch(batch, model_runner):
     if extend_seq_lens is None:
         extend_seq_lens = batch.extend_seq_lens
 
-    input_embedding = _prepare_device_array(
-        batch.input_embedding, replicated_2d, "forward.input_embedding"
-    )
+    input_embedding = prepare_array(batch.input_embedding, replicated_2d, "forward.input_embedding")
     if input_embedding is not None:
         input_embedding = input_embedding.astype(jnp.bfloat16)
 
     deepstack_visual_embedding = None
     if getattr(batch, "apply_for_deepstack", False):
-        deepstack_visual_embedding = _prepare_device_array(
+        deepstack_visual_embedding = prepare_array(
             batch.deepstack_visual_embedding,
             replicated_2d,
             "forward.deepstack_visual_embedding",
@@ -1801,13 +1797,11 @@ def _make_forward_batch(batch, model_runner):
             deepstack_visual_embedding = deepstack_visual_embedding.astype(jnp.bfloat16)
 
     if batch.lora_scalings is not None:
-        lora_scalings = _prepare_device_array(
-            batch.lora_scalings, data_sharding, "forward.lora_scalings"
-        )
-        lora_token_indices = _prepare_device_array(
+        lora_scalings = prepare_array(batch.lora_scalings, data_sharding, "forward.lora_scalings")
+        lora_token_indices = prepare_array(
             batch.lora_token_indices, data_sharding, "forward.lora_token_indices"
         )
-        lora_ranks = _prepare_device_array(batch.lora_ranks, data_sharding, "forward.lora_ranks")
+        lora_ranks = prepare_array(batch.lora_ranks, data_sharding, "forward.lora_ranks")
     else:
         lora_scalings = batch.lora_scalings
         lora_token_indices = batch.lora_token_indices
@@ -1817,25 +1811,21 @@ def _make_forward_batch(batch, model_runner):
         bid=batch.bid,
         forward_mode=batch.forward_mode,
         batch_size=len(batch.seq_lens),
-        input_ids=_prepare_device_array(input_ids, data_sharding, "forward.input_ids"),
-        seq_lens=_prepare_device_array(batch.seq_lens, data_sharding, "forward.seq_lens"),
-        out_cache_loc=_prepare_device_array(
-            batch.out_cache_loc, data_sharding, "forward.out_cache_loc"
-        ),
-        positions=_prepare_device_array(positions, data_sharding, "forward.positions"),
-        mrope_positions=_prepare_device_array(
+        input_ids=prepare_array(input_ids, data_sharding, "forward.input_ids"),
+        seq_lens=prepare_array(batch.seq_lens, data_sharding, "forward.seq_lens"),
+        out_cache_loc=prepare_array(batch.out_cache_loc, data_sharding, "forward.out_cache_loc"),
+        positions=prepare_array(positions, data_sharding, "forward.positions"),
+        mrope_positions=prepare_array(
             batch.mrope_positions, replicated_2d, "forward.mrope_positions"
         ),
-        req_pool_indices=_prepare_device_array(
+        req_pool_indices=prepare_array(
             batch.req_pool_indices, data_sharding, "forward.req_pool_indices"
         ),
-        cache_loc=_prepare_device_array(batch.cache_loc, data_sharding, "forward.cache_loc"),
-        extend_prefix_lens=_prepare_device_array(
+        cache_loc=prepare_array(batch.cache_loc, data_sharding, "forward.cache_loc"),
+        extend_prefix_lens=prepare_array(
             batch.extend_prefix_lens, data_sharding, "forward.extend_prefix_lens"
         ),
-        extend_seq_lens=_prepare_device_array(
-            extend_seq_lens, data_sharding, "forward.extend_seq_lens"
-        ),
+        extend_seq_lens=prepare_array(extend_seq_lens, data_sharding, "forward.extend_seq_lens"),
         lora_ids=batch.lora_ids,
         lora_scalings=lora_scalings,
         lora_token_indices=lora_token_indices,
@@ -1848,7 +1838,7 @@ def _make_forward_batch(batch, model_runner):
         apply_for_deepstack=batch.apply_for_deepstack,
         deepstack_visual_embedding=deepstack_visual_embedding,
         expert_location_metadata=get_global_expert_location_metadata(),
-        recurrent_indices=_prepare_device_array(
+        recurrent_indices=prepare_array(
             batch.recurrent_indices, data_sharding, "forward.recurrent_indices"
         ),
     )

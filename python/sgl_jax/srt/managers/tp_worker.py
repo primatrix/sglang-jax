@@ -479,6 +479,7 @@ class ModelWorker:
         forward_metadata=None,
         future_map=None,
         future_slots=None,
+        logits_metadata: LogitsMetadata | None = None,
     ) -> tuple[LogitsProcessorOutput, jax.Array | None, int]:
         # Prepare LoRA batch if LoRA is enabled
         if self.worker.server_args.enable_lora and self.need_prepare_lora_batch:
@@ -504,7 +505,8 @@ class ModelWorker:
             )
 
         self.model_runner.attn_backend.forward_metadata = forward_metadata
-        logits_metadata = LogitsMetadata.from_model_worker_batch(model_worker_batch, self.mesh)
+        if logits_metadata is None:
+            logits_metadata = LogitsMetadata.from_model_worker_batch(model_worker_batch, self.mesh)
 
         # Pathways-PD: fuse run_model+sampler+resolve/set into one jit so a
         # decode tick is a single Execute through the ordered dispatch queue.

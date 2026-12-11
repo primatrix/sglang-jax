@@ -21,13 +21,17 @@ results. Neither scope inserts a synchronization just for profiling.
 | `speculative/verify/*` | Chain construction, attention metadata and acceptance selection |
 | `speculative/relay/*` | Device-resident state passed between overlapping rounds |
 | `standalone/ssd/target/round` | One asynchronous Target verification round |
-| `standalone/ssd/target/select_candidates` | Read ready neural candidates, bounded wait, or n-gram fallback |
+| `standalone/ssd/target/select_candidates` | Select current-prefix candidates using the batch-size policy below |
+| `standalone/ssd/target/wait_neural_candidates` | For batches up to 16, wait for complete neural candidates, including active-prefix repair |
 | `standalone/ssd/target/prepare_verify` | Allocate Target slots and assemble its verification batch |
 | `standalone/ssd/target/execute_verify` | Submit Target computation and collect token predictions |
+| `standalone/ssd/target/prepare_cached_metadata` | Reuse unchanged device inputs and upload changed Target metadata |
+| `standalone/host/collect_predictions` | Materialize model predictions; includes completion and transfer waiting |
 | `standalone/ssd/target/accept_predictions` | Accept the matching prefix and select recovery/bonus tokens |
 | `standalone/target/commit_and_send_outcome` | Update confirmed tokens and send the outcome to Draft |
 | `standalone/ssd/target/{enqueue_command,wait_event,apply_event}` | Target side of the process protocol |
 | `standalone/ssd/draft/{wait_command,handle_command}` | Draft command thread; command type is trace metadata |
+| `standalone/ssd/draft/receive_plan_batch` | Apply one Target batch's plans under one producer lock |
 | `standalone/draft/apply_target_outcome` | Match/promote a branch or arrange prefix repair |
 | `standalone/ssd/draft/schedule` | Plan future branches, reclaim dead rows and select the next batch |
 | `standalone/ssd/draft/wait_for_work` | Intentional producer sleep when no row can advance |
@@ -92,6 +96,61 @@ Prepared Host reuse can be discarded before submission. `draft_forward_us`
 sums per-step host-observed latency and can overlap. These changes still need
 TPU profile measurements; local tests do not establish the remaining gap size.
 
+## SSD Target metadata and plan submission
+
+The local, DP1 Qwen3 verification path reuses the shared speculative forward
+and logits metadata builders. Forward and attention share `seq_lens`; forward
+and logits share `extend_seq_lens`. A bounded cache keeps one immutable Host
+snapshot and device value per field. Values, dtype and sharding are checked on
+each use, so page changes, different row order and recycled request slots do not
+reuse stale metadata. Changed inputs use a single local `device_put` per field.
+FlashAttention consumes its compact page table and does not upload the unused
+token-sized `ForwardBatch.cache_loc`; native CPU attention retains that input.
+LoRA, other attention backends and meshes spanning hosts retain the ordinary
+preparation path. Model execution, greedy selection and acceptance are unchanged.
+
+Snapshots expose `verify_metadata.uploaded_arrays`, `uploaded_bytes` and
+`reused_arrays`. Reuse counts include sharing between metadata consumers within
+one round, not only reuse across rounds. Host metadata construction still runs;
+this cache removes redundant uploads rather than all preparation work.
+
+Target sends all `PlanRequest` records for one verification batch in a single
+`PlanBatchRequest`, before dispatching its model. Draft applies them under one
+condition lock, retaining round/generation validation and preventing the producer
+from scheduling a partially applied plan batch. Outcomes remain per request.
+CPU metadata tests and reduced-Qwen3 AOT check correctness; TPU bubble reduction
+must be measured separately with warmed ten-step profiles.
+
+## Complete neural candidates for small SSD batches
+
+SSD verification batches with **at most 16 requests** (including BS1/4/16)
+require the complete neural proposal for each request's candidate budget.
+The usual budget is three tokens; remaining output/context capacity and the
+batch token budget can shorten it. A fully ready outcome-cache hit proceeds
+immediately. A partial/in-flight hit waits for its remaining tokens. A missed
+outcome, including a wrong recovery token or omitted acceptance-length branch,
+repairs the active path using the actual confirmed prefix and valid shared KV.
+Target waits for those neural predictions before dispatching verification.
+Neither an elapsed `--speculative-ssd-wait-ms` nor an empty/partial publication
+permits n-gram fallback on this path. Requests with zero candidate budget do not
+wait. Draft failure, process exit or request replacement raises an error instead
+of silently advancing verification.
+
+Candidate generation and round checks remain in force. A late ancestor result
+is reusable only if its complete confirmed prefix matches; old errors cannot
+mark a newer round as failed. The producer yields speculative continuations
+when a different active path needs candidates, drains already submitted work,
+then returns to active-row-first scheduling. It does not cancel device work or
+reclaim in-flight KV early.
+
+Target counters `ssd_neural_wait_batches`, `ssd_neural_wait_requests` and
+`ssd_neural_wait_us` measure actual waits; `ssd_neural_verify_batches` counts
+verification batches under this policy. Draft's `draft_active_priority_yields`
+counts returns to scheduling to serve a missing active proposal. These waits
+are algorithmic dependencies and should be separated from Host preparation
+bubbles when reading profiles. Batches larger than 16 retain the existing
+bounded-wait and n-gram fallback policy.
+
 ## Capture and compare
 
 Warm up all measured shapes, then capture **10 Target scheduler steps**. For SSD,
@@ -114,9 +173,10 @@ nested `wait_for_work`; subtract the wait before interpreting scheduler CPU cost
 `--speculative-ssd-branch-accept-lengths 2 3` precomputes only those two
 outcomes. The length counts accepted Draft tokens and excludes the Target
 bonus/recovery token; omitting the flag retains all outcomes. A skipped branch
-still commits the verified Target output, repairs the active prefix, and uses
-the existing n-gram fallback until neural candidates are ready. It does not
-skip Target verification or force n-gram tokens when a neural continuation is ready.
+still commits the verified Target output and repairs the active prefix.
+Batches of at most 16 wait for the repaired neural proposal; larger batches
+may use n-gram fallback under their bounded-wait policy. Neither policy skips
+Target verification.
 
 Compare `accepted_draft_length_*` and `verified_requests` counters with Draft
 rows, neural candidate fraction, throughput and the profile's padded batch

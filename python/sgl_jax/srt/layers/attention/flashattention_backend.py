@@ -230,6 +230,8 @@ class FlashAttention(AttentionBackend):
     def get_forward_metadata(
         self,
         batch: ModelWorkerBatch,
+        *,
+        upload=device_array,
     ):
         """Return the metadata for a forward pass."""
         metadata = FlashAttentionMetadata()
@@ -314,7 +316,7 @@ class FlashAttention(AttentionBackend):
             metadata.swa_page_indices,
             metadata.seq_lens,
             metadata.distribution,
-        ) = device_array(
+        ) = upload(
             (cu_q_lens, cu_kv_lens, page_indices, swa_page_indices, seq_lens, distribution),
             sharding=(NamedSharding(self.mesh, P("data"))),
         )

@@ -1,6 +1,7 @@
 import os
 import threading
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from queue import Queue
 from types import SimpleNamespace
 
@@ -27,6 +28,7 @@ from sgl_jax.srt.speculative.standalone_protocol import (
     ErrorMessage,
     OpenRequest,
     OutcomeMessage,
+    PlanBatchRequest,
     ReadyMessage,
     RequestKey,
     StoppedMessage,
@@ -381,7 +383,7 @@ def test_verify_entrypoint_bonus_and_kv_rollback(monkeypatch, accepted):
     )
     batch = SimpleNamespace(reqs_info=[info])
 
-    def predict(target, work):
+    def predict(target, work, **_kwargs):
         assert list(work.input_ids[:4]) == [10, 11, 12, 13]
         predictions = np.array([11, 12, 13, 90])
         predictions[accepted] = 90
@@ -415,7 +417,7 @@ def test_verify_mixed_batch_reserves_bonus_per_request(monkeypatch):
             SimpleNamespace(
                 rid=rid,
                 output_ids=[],
-                sampling_params=SimpleNamespace(max_new_tokens=20),
+                sampling_params=SimpleNamespace(max_new_tokens=count + 1),
                 seqlen=1,
                 req_pool_idx=None,
             )
@@ -439,12 +441,19 @@ def test_verify_mixed_batch_reserves_bonus_per_request(monkeypatch):
     )
     batch = SimpleNamespace(reqs_info=[info])
 
-    def predict(target, work):
+    def predict(target, work, **_kwargs):
         return work.input_ids + 1, 0
 
     monkeypatch.setattr(standalone_module, "_predict", predict)
     _, outputs, accepted, widths, _ = worker.verify(batch)
     assert accepted == counts
+    assert len(worker.transport.messages) == 1
+    plan = worker.transport.messages[0]
+    assert isinstance(plan, PlanBatchRequest)
+    assert [p.key.rid for p in plan.requests] == [req.rid for req in reqs]
+    assert [p.candidates for p in plan.requests] == [
+        worker.requests[req.rid].candidates for req in reqs
+    ]
     assert sum(widths) == len(reqs) + sum(counts)
     for i, count in enumerate(counts):
         assert outputs[i] == list(range(11, 12 + count))
@@ -1351,7 +1360,10 @@ def test_mixed_batch_drops_completed_branch_before_main_bonus_step(monkeypatch):
 
 
 @pytest.mark.parametrize("fail_compacted_submit", [False, True])
-def test_retiring_first_row_keeps_other_request_in_flight(monkeypatch, fail_compacted_submit):
+@pytest.mark.parametrize("repair_needed", [False, True])
+def test_retiring_row_prioritizes_repair_or_compacts_survivors(
+    monkeypatch, fail_compacted_submit, repair_needed
+):
     worker = bare_worker()
     state_a = worker.requests["r"]
     state_b = DraftRequest(DraftNode(DraftStream([20], 4)))
@@ -1379,13 +1391,23 @@ def test_retiring_first_row_keeps_other_request_in_flight(monkeypatch, fail_comp
     def collect(result):
         collected.append(result)
         if len(collected) == 1:
-            worker.commit("r", 0, [99], 0, 99)
+            if repair_needed:
+                worker.commit("r", 0, [99], 0, 99)
+            else:
+                worker.discard("r")
         return result
 
     monkeypatch.setattr(module, "_predict_step_async", predict)
     monkeypatch.setattr(module.jax, "device_get", collect)
     selected = [(key, state, state.active, 1, 1) for key, state in worker.requests.items()]
-    if fail_compacted_submit:
+    if repair_needed:
+        worker._run_split_steps(selected, batch)
+        assert batches == [tuple(rows)] * 2
+        assert len(collected) == 2
+        assert list(state_b.active.stream.candidates) == [21, 22]
+        assert worker.stats["draft_active_priority_yields"] == 1
+        assert len(nodes[0].processed) == 2
+    elif fail_compacted_submit:
         with pytest.raises(RuntimeError, match="compacted submission failed"):
             worker._run_split_steps(selected, batch)
         assert len(collected) == 2
@@ -1766,3 +1788,256 @@ def test_compact_device_tokens_preserves_sharding_padding_and_warmed_shapes(monk
     assert model_misses == 0
     assert worker.draft._ssd_step._cache_size() == 1
     np.testing.assert_array_equal(np.asarray(prediction)[:2, 0], [25, 7])
+
+
+def test_plan_batch_preserves_round_validation():
+    worker = bare_worker()
+    worker.requests["second"] = DraftRequest(DraftNode(DraftStream([20], 4)))
+    worker.requests["second"].round_id = 1
+    worker.plan_batch([("r", 0, [11, 12]), ("second", 0, [21]), ("missing", 0, [30])])
+    assert worker.requests["r"].window == (11, 12)
+    assert worker.requests["second"].window is None
+    worker.plan_batch([("second", 1, [22])])
+    assert worker.requests["second"].window == (22,)
+
+
+class ObservedCondition(threading.Condition):
+    def __init__(self):
+        super().__init__()
+        self.waits = Queue()
+
+    def wait(self, timeout=None):
+        self.waits.put(None)
+        return super().wait(timeout)
+
+
+def small_ssd_batch(size, hit):
+    worker, _ = bare_verifier()
+    worker.eligible = lambda req: True
+    worker.stopping = False
+    worker.condition = ObservedCondition()
+    worker.requests.clear()
+    reqs = []
+    for i in range(size):
+        rid = str(i)
+        state = _TargetRequest(RequestKey("test", rid, 1), [10], candidates=(11, 12, 13))
+        worker.requests[rid] = state
+        outcome = (11, 98) if hit == "miss" else (11, 99)
+        proposed = (100, 101, 102) if hit == "ready" else (100,)
+        assert state.receive_branch(BranchCandidateMessage(state.key, 0, outcome, proposed))
+        req = SimpleNamespace(
+            rid=rid,
+            output_ids=[11, 99],
+            finished=lambda: False,
+            sampling_params=SimpleNamespace(max_new_tokens=20),
+            seqlen=3,
+            req_pool_idx=None,
+        )
+        worker.commit(req, 0)
+        reqs.append(req)
+    pool, allocator = worker.target.get_memory_pool()
+    rows = np.asarray(pool.alloc(reqs), np.int32)
+    module._allocate(pool, allocator, rows, np.zeros(size, np.int32), np.full(size, 3, np.int32))
+    info = SimpleNamespace(
+        reqs=reqs,
+        seq_lens=np.full(size, 3, np.int32),
+        seq_lens_sum=3 * size,
+        req_pool_indices=rows,
+        input_ids=np.full(size, 99, np.int32),
+    )
+    return worker, SimpleNamespace(reqs_info=[info])
+
+
+@pytest.mark.parametrize("size", [1, 4, 16])
+@pytest.mark.parametrize("hit", ["miss", "pending", "ready"])
+def test_small_ssd_verifies_only_complete_current_prefix_neural_candidates(monkeypatch, size, hit):
+    worker, batch = small_ssd_batch(size, hit)
+    submitted = threading.Event()
+
+    def predict(_target, work, **_kwargs):
+        submitted.set()
+        np.testing.assert_array_equal(
+            work.input_ids[: size * 4], np.tile([99, 100, 101, 102], size)
+        )
+        return work.input_ids + 1, 0
+
+    monkeypatch.setattr(standalone_module, "_predict", predict)
+    monkeypatch.setattr(
+        standalone_module, "ngram_proposals", lambda *_: pytest.fail("neural wait used n-gram")
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(worker.verify, batch)
+        try:
+            if hit != "ready":
+                worker.condition.waits.get(timeout=5)
+                assert not submitted.is_set()
+                with worker.condition:
+                    while not worker.condition.waits.empty():
+                        worker.condition.waits.get_nowait()
+                    states = list(worker.requests.values())
+                    # A wrong ancestor prediction cannot satisfy the repaired round.
+                    for state in states:
+                        assert not state.receive_candidates(
+                            CandidateMessage(state.key, 0, (11, 12, 13, 14))
+                        )
+                        assert not state.receive_branch(
+                            BranchCandidateMessage(state.key, 0, (11, 98), (100, 101, 102))
+                        )
+                    for state in states[:-1]:
+                        assert state.receive_candidates(
+                            CandidateMessage(state.key, 1, (100, 101, 102))
+                        )
+                    # One token is not a complete proposal, even when marked complete.
+                    assert states[-1].receive_candidates(
+                        CandidateMessage(states[-1].key, 1, (100,), complete=True)
+                    )
+                    worker.condition.notify_all()
+                worker.condition.waits.get(timeout=5)
+                assert not submitted.is_set()
+                with worker.condition:
+                    assert states[-1].receive_candidates(
+                        CandidateMessage(states[-1].key, 1, (100, 101, 102))
+                    )
+                    worker.condition.notify_all()
+            _, outputs, accepted, widths, _ = result.result(timeout=5)
+            assert outputs == [[100, 101, 102, 103]] * size
+            assert accepted == [3] * size
+            np.testing.assert_array_equal(widths, 4)
+            assert worker.stats["ngram_candidates"] == 0
+            assert worker.stats["model_candidates"] == 3 * size
+            assert worker.stats["ssd_neural_verify_batches"] == 1
+            assert worker.stats["ssd_neural_wait_batches"] == (hit != "ready")
+        finally:
+            with worker.condition:
+                worker.stopping = True
+                worker.condition.notify_all()
+
+
+@pytest.mark.parametrize("failure", ["failed", "stopped", "exited", "replaced", "round_changed"])
+def test_ssd_neural_wait_fails_without_fallback(monkeypatch, failure):
+    worker, _ = small_ssd_batch(1, "miss")
+    state = worker.requests["0"]
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(worker._wait_for_ssd_neural, [state], [3])
+        try:
+            worker.condition.waits.get(timeout=5)
+            with worker.condition:
+                if failure == "failed":
+                    state.failed = True
+                elif failure == "stopped":
+                    worker.stopping = True
+                elif failure == "exited":
+                    monkeypatch.setattr(worker.transport, "is_alive", lambda: False)
+                elif failure == "replaced":
+                    worker.requests["0"] = _TargetRequest(RequestKey("test", "0", 2), [10])
+                else:
+                    state.round_id += 1
+                worker.condition.notify_all()
+            with pytest.raises(RuntimeError):
+                future.result(timeout=5)
+        finally:
+            with worker.condition:
+                worker.stopping = True
+                worker.condition.notify_all()
+
+
+def test_ssd_neural_wait_honors_short_windows_and_exact_late_rebase():
+    worker, _ = small_ssd_batch(1, "miss")
+    state = worker.requests["0"]
+    assert state.receive_candidates(CandidateMessage(state.key, 0, (11, 99, 100, 101)))
+    worker._wait_for_ssd_neural([state], [2])
+    worker._wait_for_ssd_neural([None], [0])
+    with pytest.raises(RuntimeError, match="open Draft request"):
+        worker._wait_for_ssd_neural([None], [1])
+    assert not worker.stats["ssd_neural_wait_batches"]
+
+
+def test_active_repair_interrupts_unrelated_branch_continuations():
+    worker = bare_worker()
+    old = worker.requests["r"].active
+    other = DraftRequest(DraftNode(DraftStream([20], 4)))
+    worker.requests["other"] = other
+    worker.commit("r", 0, [99], 0, 99)
+    assert worker.requests["r"].active is not old
+    selected = [("other", other, other.active, 1, 1)]
+    assert worker._prepare_next_decode(selected) is None
+    assert worker.stats["draft_active_priority_yields"] == 1
+    assert other.active.processed == []
+
+
+@pytest.mark.parametrize("accepted,correction", [(0, 99), (1, 99), (2, 99), (3, 99)])
+def test_missed_outcome_recomputes_from_actual_prefix(monkeypatch, accepted, correction):
+    worker = bare_worker()
+    state = worker.requests["r"]
+    # No outcome branches are ready. The real correction must enter the model.
+    outcome = [11, 12, 13][:accepted] + [correction]
+    worker.commit("r", 0, outcome, accepted, correction)
+    seen_inputs = []
+    published = []
+    ready = threading.Event()
+
+    def predict(_draft, batch, top_k):
+        seen_inputs.append(batch.input_ids[: batch.real_input_ids_len].tolist())
+        ends = (
+            np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+            if batch.extend_seq_lens is not None
+            else np.arange(batch.real_bs)
+        )
+        ids = batch.input_ids[ends] + 1
+        return np.stack([ids, ids + 100], axis=1), 0
+
+    def publish(key, round_id, candidates, complete, failed):
+        assert key == "r" and round_id == 1 and not failed
+        published.append(tuple(candidates))
+        if len(candidates) >= 3:
+            ready.set()
+
+    worker.publish = publish
+    monkeypatch.setattr(module, "_predict_async", predict)
+    worker.producer = threading.Thread(target=worker._produce)
+    worker.producer.start()
+    try:
+        assert ready.wait(5)
+        assert seen_inputs[0] == [10, *outcome]
+        assert published[-1] == (100, 101, 102)
+        assert state.active.stream.committed == [10, *outcome]
+    finally:
+        worker.close()
+    assert worker.draft_allocator.available_size() == 512
+
+
+def test_large_ssd_batch_retains_bounded_wait_and_ngram_policy(monkeypatch):
+    worker, batch = small_ssd_batch(17, "miss")
+    worker.target.get_precompile_paddings = lambda: (
+        [1, 4, 16, 64],
+        [1, 4, 16, 32],
+        [128, 512, 2048, 4096],
+    )
+    monkeypatch.setattr(
+        worker, "_wait_for_ssd_neural", lambda *_: pytest.fail("large batch entered strict wait")
+    )
+    monkeypatch.setattr(
+        standalone_module, "ngram_proposals", lambda history, limit: list(range(100, 100 + limit))
+    )
+    monkeypatch.setattr(
+        standalone_module, "_predict", lambda _target, work, **_kwargs: (work.input_ids + 1, 0)
+    )
+    result = worker.verify(batch)
+    assert result is not None
+    assert worker.stats["ngram_candidates"] == 64 - 17
+    assert worker.stats["ssd_neural_verify_batches"] == 0
+
+
+def test_old_round_error_does_not_fail_current_repair():
+    worker, _ = small_ssd_batch(1, "miss")
+    state = worker.requests["0"]
+    events = Queue()
+    events.put(ErrorMessage("PlanBatchRequest", "stale failure", key=state.key, round_id=0))
+    events.put(CandidateMessage(RequestKey("test", "0", 0), 1, (8, 9, 10)))
+    events.put(CandidateMessage(state.key, 1, (100, 101, 102)))
+    events.put(StoppedMessage())
+    worker.transport.receive = events.get
+    worker._receive_events()
+    assert not state.failed
+    assert state.candidates == (100, 101, 102)
+    assert worker.stats["stale_candidate_messages"] == 1

@@ -15,6 +15,7 @@ from sgl_jax.srt.speculative.standalone_protocol import (
     GenerateRequest,
     OpenRequest,
     OutcomeMessage,
+    PlanBatchRequest,
     PlanRequest,
     ReadyMessage,
     RequestKey,
@@ -126,6 +127,14 @@ def run_standalone_draft_process(
                             True,
                             failed,
                         )
+                    elif isinstance(command, PlanBatchRequest):
+                        engine.plan_batch(
+                            [
+                                (req.key, req.round_id, req.candidates)
+                                for req in command.requests
+                                if keys.get((req.key.client_id, req.key.rid)) == req.key
+                            ]
+                        )
                     elif isinstance(command, PlanRequest):
                         identity = (command.key.client_id, command.key.rid)
                         if keys.get(identity) == command.key:
@@ -154,6 +163,18 @@ def run_standalone_draft_process(
                     else:
                         raise TypeError(f"Unsupported Draft command: {type(command).__name__}")
                 except Exception:
+                    if isinstance(command, PlanBatchRequest):
+                        detail = get_exception_traceback()
+                        for req in command.requests:
+                            events.put(
+                                ErrorMessage(
+                                    operation="PlanBatchRequest",
+                                    detail=detail,
+                                    key=req.key,
+                                    round_id=req.round_id,
+                                )
+                            )
+                        continue
                     events.put(
                         ErrorMessage(
                             operation=type(command).__name__,

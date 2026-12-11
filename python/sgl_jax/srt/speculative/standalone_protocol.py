@@ -39,6 +39,11 @@ class PlanRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class PlanBatchRequest:
+    requests: tuple[PlanRequest, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class OutcomeMessage:
     key: RequestKey
     round_id: int
@@ -68,6 +73,7 @@ type DraftCommand = (
     | GenerateRequest
     | GenerateBatchRequest
     | PlanRequest
+    | PlanBatchRequest
     | OutcomeMessage
     | DiscardRequest
     | SnapshotRequest

@@ -1635,14 +1635,19 @@ class ServerArgs:
             help=(
                 "SSD acceptance lengths to precompute (accepted Draft tokens, excluding "
                 "the Target bonus/recovery token). Default: all lengths. Other outcomes "
-                "use the normal active-prefix repair and n-gram fallback."
+                "use active-prefix repair. SSD batches of at most 16 requests wait for "
+                "complete neural candidates; larger batches may use n-gram fallback."
             ),
         )
         parser.add_argument(
             "--speculative-ssd-wait-ms",
             type=float,
             default=ServerArgs.speculative_ssd_wait_ms,
-            help="SSD-only bounded wait for each request to publish a candidate, in milliseconds.",
+            help=(
+                "SSD bounded wait in milliseconds for batches larger than 16 requests. "
+                "Batches of at most 16 always wait for complete neural candidates, "
+                "including after a missed outcome, regardless of this value."
+            ),
         )
         parser.add_argument(
             "--speculative-eagle-topk",

@@ -7,6 +7,7 @@ import logging
 import os
 import queue
 import threading
+import time
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -36,6 +37,7 @@ from sgl_jax.srt.speculative.standalone_protocol import (
     GenerateRequest,
     OpenRequest,
     OutcomeMessage,
+    PlanBatchRequest,
     PlanRequest,
     ReadyMessage,
     RequestKey,
@@ -54,6 +56,10 @@ if TYPE_CHECKING:
     from sgl_jax.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+# Small SSD batches require complete neural proposals, including after a
+# missed outcome. Larger batches retain the bounded-wait policy.
+SSD_NEURAL_WAIT_MAX_BATCH_SIZE = 16
 
 type VerifyResult = tuple[
     int,
@@ -239,7 +245,11 @@ class StandaloneWorker:
                     self.stats["draft_process_errors"] += 1
                     if event.key is not None:
                         state = self.requests.get(event.key.rid)
-                        if state is not None and state.key == event.key:
+                        if (
+                            state is not None
+                            and state.key == event.key
+                            and (event.round_id is None or event.round_id == state.round_id)
+                        ):
                             state.failed = True
                             state.candidate_complete = True
                     logger.error(
@@ -247,6 +257,8 @@ class StandaloneWorker:
                         event.operation,
                         event.detail,
                     )
+                    if event.fatal:
+                        self.stopping = True
                 elif isinstance(event, StoppedMessage):
                     self.stopping = True
                     self.condition.notify_all()
@@ -338,6 +350,57 @@ class StandaloneWorker:
                     raise RuntimeError("Standalone Draft stopped while generating candidates")
                 self.condition.wait(timeout=0.1)
 
+    @partial(jax.profiler.annotate_function, name="standalone/ssd/target/wait_neural_candidates")
+    def _wait_for_ssd_neural(
+        self, states: Sequence[_TargetRequest | None], limits: Sequence[int]
+    ) -> None:
+        """Wait for complete current-prefix proposals, never a fallback.
+
+        OutcomeMessage already triggered promotion or active-prefix repair in
+        Draft. The receiver only accepts matching generations/rounds or exact
+        prefix rebases. The timeout checks liveness, not permission to proceed.
+        """
+        with self.condition:
+            expected = []
+            for state, limit in zip(states, limits, strict=True):
+                if limit == 0:
+                    continue
+                if state is None:
+                    raise RuntimeError("SSD neural verification requires an open Draft request")
+                expected.append((state, state.round_id, limit))
+            started = None
+            try:
+                while expected:
+                    if getattr(self, "stopping", False) or not self.transport.is_alive():
+                        raise RuntimeError(
+                            "Standalone Draft stopped while waiting for neural candidates"
+                        )
+                    for state, round_id, _limit in expected:
+                        if (
+                            self.requests.get(state.key.rid) is not state
+                            or state.round_id != round_id
+                        ):
+                            raise RuntimeError(
+                                "SSD request changed while waiting for neural candidates"
+                            )
+                        if state.failed:
+                            raise RuntimeError(
+                                "Standalone Draft failed while repairing neural candidates"
+                            )
+                    pending = [
+                        state for state, _, limit in expected if len(state.candidates) < limit
+                    ]
+                    if not pending:
+                        return
+                    if started is None:
+                        started = time.perf_counter()
+                        self.stats["ssd_neural_wait_batches"] += 1
+                        self.stats["ssd_neural_wait_requests"] += len(pending)
+                    self.condition.wait(timeout=0.1)
+            finally:
+                if started is not None:
+                    self.stats["ssd_neural_wait_us"] += int((time.perf_counter() - started) * 1e6)
+
     def _candidate_limits(self, reqs: Sequence[Req]) -> list[int]:
         capacities = [
             max(
@@ -367,6 +430,7 @@ class StandaloneWorker:
         reqs = info.reqs
         if not reqs or len(reqs) > self.max_width or any(not self.eligible(req) for req in reqs):
             return None
+        require_neural = self.mode == "ssd" and len(reqs) <= SSD_NEURAL_WAIT_MAX_BATCH_SIZE
         with jax.profiler.TraceAnnotation("standalone/ssd/target/select_candidates"):
             limits = self._candidate_limits(reqs)
             commands = []
@@ -382,14 +446,15 @@ class StandaloneWorker:
                 self._wait_for_serial(
                     [state for state, limit in zip(states, limits, strict=True) if limit]
                 )
-
             with self.condition:
+                if require_neural:
+                    self._wait_for_ssd_neural(states, limits)
                 waiting = [
                     state
                     for state, limit in zip(states, limits, strict=True)
                     if state is not None and limit
                 ]
-                if self.mode == "ssd" and waiting and self.wait_seconds > 0:
+                if self.mode == "ssd" and not require_neural and waiting and self.wait_seconds > 0:
                     self.condition.wait_for(
                         lambda: all(state.failed or state.candidates for state in waiting),
                         timeout=self.wait_seconds,
@@ -399,7 +464,9 @@ class StandaloneWorker:
                 for state, limit in zip(states, limits, strict=True):
                     ready = list(state.candidates[:limit]) if state is not None else []
                     self.stats["model_candidates"] += len(ready)
-                    if state is not None and not ready and limit:
+                    if require_neural and len(ready) != limit:
+                        raise RuntimeError("SSD neural proposal changed before verification")
+                    if not require_neural and state is not None and not ready and limit:
                         ready = ngram_proposals(state.committed, limit)
                         self.stats["ngram_candidates"] += len(ready)
                     candidates.append(ready)
@@ -408,8 +475,8 @@ class StandaloneWorker:
                 if not any(candidates):
                     self.stats["target_only_steps"] += 1
                     return None
-            for command in plans:
-                self.transport.send(command)
+            if plans:
+                self.transport.send(PlanBatchRequest(tuple(plans)))
 
         with jax.profiler.TraceAnnotation("standalone/ssd/target/prepare_verify"):
             widths = np.array([len(ids) + 1 for ids in candidates], dtype=np.int32)
@@ -440,7 +507,7 @@ class StandaloneWorker:
                 verify_buckets=self.verify_buckets,
             )
         with jax.profiler.TraceAnnotation("standalone/ssd/target/execute_verify"):
-            predictions, misses = _predict(self.target, work)
+            predictions, misses = _predict(self.target, work, cache_metadata=True)
             self.stats["target_compile_misses"] += misses
 
         with jax.profiler.TraceAnnotation("standalone/ssd/target/accept_predictions"):
@@ -454,6 +521,8 @@ class StandaloneWorker:
                 offset += width
             with self.condition:
                 self.stats["verify_steps"] += 1
+                if require_neural:
+                    self.stats["ssd_neural_verify_batches"] += 1
                 self.stats["verified_candidates"] += sum(map(len, candidates))
                 self.stats["verified_requests"] += len(accepted)
                 for count in accepted:
@@ -504,6 +573,11 @@ class StandaloneWorker:
                 "mode": self.mode,
                 "draft_pid": self.draft_pid,
                 **self.stats,
+                "verify_metadata": dict(
+                    getattr(
+                        getattr(self.target, "_standalone_verify_metadata_cache", None), "stats", {}
+                    )
+                ),
                 "active_requests": len(self.requests),
                 "queued_candidates": sum(len(state.candidates) for state in self.requests.values()),
                 "draft": draft,
