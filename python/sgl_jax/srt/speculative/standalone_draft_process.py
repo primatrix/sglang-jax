@@ -17,6 +17,8 @@ from sgl_jax.srt.speculative.standalone_protocol import (
     OutcomeMessage,
     PlanBatchRequest,
     PlanRequest,
+    ProfileRequest,
+    ProfileResult,
     ReadyMessage,
     RequestKey,
     ShutdownRequest,
@@ -106,7 +108,26 @@ def run_standalone_draft_process(
                 try:
                     if isinstance(command, ShutdownRequest):
                         break
-                    if isinstance(command, OpenRequest):
+                    if isinstance(command, ProfileRequest):
+                        # Startup must finish before Target resumes scheduling;
+                        # queued Outcomes otherwise create a false wait bubble.
+                        try:
+                            if command.output_dir is None:
+                                jax.profiler.stop_trace()
+                            else:
+                                options = jax.profiler.ProfileOptions()
+                                if command.host_tracer_level is not None:
+                                    options.host_tracer_level = command.host_tracer_level
+                                if command.python_tracer_level is not None:
+                                    options.python_tracer_level = command.python_tracer_level
+                                jax.profiler.start_trace(
+                                    command.output_dir, profiler_options=options
+                                )
+                        except Exception:
+                            events.put(ProfileResult(command.ticket, get_exception_traceback()))
+                        else:
+                            events.put(ProfileResult(command.ticket))
+                    elif isinstance(command, OpenRequest):
                         identity = (command.key.client_id, command.key.rid)
                         previous = keys.get(identity)
                         if previous is not None and previous != command.key:

@@ -64,6 +64,14 @@ class SnapshotRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class ProfileRequest:
+    ticket: int
+    output_dir: str | None
+    host_tracer_level: int | None = None
+    python_tracer_level: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ShutdownRequest:
     pass
 
@@ -77,6 +85,7 @@ type DraftCommand = (
     | OutcomeMessage
     | DiscardRequest
     | SnapshotRequest
+    | ProfileRequest
     | ShutdownRequest
 )
 
@@ -111,6 +120,12 @@ class SnapshotMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class ProfileResult:
+    ticket: int
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ErrorMessage:
     operation: str
     detail: str
@@ -129,6 +144,7 @@ type DraftEvent = (
     | BranchCandidateMessage
     | ReadyMessage
     | SnapshotMessage
+    | ProfileResult
     | ErrorMessage
     | StoppedMessage
 )

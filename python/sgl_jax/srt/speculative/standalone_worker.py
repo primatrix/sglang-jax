@@ -39,6 +39,8 @@ from sgl_jax.srt.speculative.standalone_protocol import (
     OutcomeMessage,
     PlanBatchRequest,
     PlanRequest,
+    ProfileRequest,
+    ProfileResult,
     ReadyMessage,
     RequestKey,
     SnapshotMessage,
@@ -148,6 +150,7 @@ class StandaloneWorker:
         self.condition = threading.Condition()
         self.snapshots: dict[int, dict[str, Any]] = {}
         self.snapshot_tickets = itertools.count()
+        self.profile_results: dict[int, str | None] = {}
         self.stopping = False
         self.closed = False
         self.client_id = client_id or f"target-{os.getpid()}-{id(self):x}"
@@ -241,6 +244,8 @@ class StandaloneWorker:
                         self.stats["stale_candidate_messages"] += 1
                 elif isinstance(event, SnapshotMessage):
                     self.snapshots[event.ticket] = event.values
+                elif isinstance(event, ProfileResult):
+                    self.profile_results[event.ticket] = event.error
                 elif isinstance(event, ErrorMessage):
                     self.stats["draft_process_errors"] += 1
                     if event.key is not None:
@@ -554,6 +559,29 @@ class StandaloneWorker:
             if state is not None and output_tokens is not None and committed_count > accepted_count:
                 state.pending_outcome = (accepted_count, int(output_tokens[accepted_count]))
             self.stats["accepted_candidates"] += min(committed_count, accepted_count)
+
+    def profile_draft(
+        self,
+        output_dir: str | None,
+        host_tracer_level: int | None = None,
+        python_tracer_level: int | None = None,
+    ) -> None:
+        """Wait for the isolated profiler to initialize or finish flushing."""
+        if self.mode != "ssd":
+            return
+        ticket = next(self.snapshot_tickets)
+        self.transport.send(
+            ProfileRequest(ticket, output_dir, host_tracer_level, python_tracer_level)
+        )
+        with self.condition:
+            ready = self.condition.wait_for(
+                lambda: ticket in self.profile_results or self.stopping, timeout=120
+            )
+            if not ready or ticket not in self.profile_results:
+                raise RuntimeError("Draft profiler did not acknowledge the request")
+            error = self.profile_results.pop(ticket)
+        if error is not None:
+            raise RuntimeError(f"Draft profiler failed:\n{error}")
 
     def snapshot(self) -> dict[str, Any]:
         ticket = next(self.snapshot_tickets)

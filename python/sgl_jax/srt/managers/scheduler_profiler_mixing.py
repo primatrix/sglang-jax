@@ -220,25 +220,38 @@ class SchedulerProfilerMixin:
 
         print(f"profiler_options: {profiler_options}")
 
-        if os.getenv("JAX_PLATFORMS") != "proxy":
-            jax.profiler.start_trace(self.profiler_output_dir, profiler_options=profiler_options)
-        elif self.profiler_output_dir.startswith("gs://"):
-            # Pathways: worker device trace only. Client-side python tracer
-            # OOMs head pod on stop (millions of events); patch it out.
-            from pathwaysutils import profiling as _pwp
-
-            _pwp._original_start_trace = lambda *a, **k: None
-            _pwp._original_stop_trace = lambda *a, **k: None
-            jax.profiler.start_trace(
-                self.profiler_output_dir,
-                profiler_options=profiler_options,
-                max_num_hosts=int(os.getenv("SGLANG_PROFILE_MAX_HOSTS", "8")),
+        standalone = getattr(self, "standalone_worker", None)
+        if standalone is not None:
+            standalone.profile_draft(
+                self.profiler_output_dir + "-draft", host_tracer_level, python_tracer_level
             )
-        else:
-            # Pathways local: client-side host trace only (bypass worker RPC)
-            from pathwaysutils.profiling import _original_start_trace
 
-            _original_start_trace(self.profiler_output_dir, profiler_options=profiler_options)
+        try:
+            if os.getenv("JAX_PLATFORMS") != "proxy":
+                jax.profiler.start_trace(
+                    self.profiler_output_dir, profiler_options=profiler_options
+                )
+            elif self.profiler_output_dir.startswith("gs://"):
+                # Pathways: worker device trace only. Client-side python tracer
+                # OOMs head pod on stop (millions of events); patch it out.
+                from pathwaysutils import profiling as _pwp
+
+                _pwp._original_start_trace = lambda *a, **k: None
+                _pwp._original_stop_trace = lambda *a, **k: None
+                jax.profiler.start_trace(
+                    self.profiler_output_dir,
+                    profiler_options=profiler_options,
+                    max_num_hosts=int(os.getenv("SGLANG_PROFILE_MAX_HOSTS", "8")),
+                )
+            else:
+                # Pathways local: client-side host trace only (bypass worker RPC)
+                from pathwaysutils.profiling import _original_start_trace
+
+                _original_start_trace(self.profiler_output_dir, profiler_options=profiler_options)
+        except Exception:
+            if standalone is not None:
+                standalone.profile_draft(None)
+            raise
 
         self.profile_in_progress = True
         return ProfileReqOutput(success=True, message="Succeeded")
@@ -313,6 +326,9 @@ class SchedulerProfilerMixin:
             "Profiling done. Traces are saved to: %s",
             self.profiler_output_dir,
         )
+        standalone = getattr(self, "standalone_worker", None)
+        if standalone is not None:
+            standalone.profile_draft(None)
         self.profile_in_progress = False
         self.profiler_start_forward_ct = None
 
