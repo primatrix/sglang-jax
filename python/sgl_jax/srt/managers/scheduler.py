@@ -228,7 +228,7 @@ class Scheduler(
         precompile_params: dict | None = None,
     ):
         standalone_args = None
-        if server_args.uses_standalone_draft():
+        if server_args.uses_ssd_standalone():
             server_args.check_standalone_draft_args()
             standalone_args = server_args
             # Keep the scheduler's normal path. The target worker uses the
@@ -440,7 +440,11 @@ class Scheduler(
             if n_mtp is None and self.spec_algorithm.is_nextn():
                 n_mtp = server_args.speculative_num_steps
             self._spec_multi_layer = n_mtp is not None and n_mtp > 1
-            if self._spec_multi_layer:
+            if self.spec_algorithm.is_standalone():
+                from sgl_jax.srt.speculative.standalone_spec_worker import (
+                    StandaloneSpecWorker as _SpecWorkerCls,
+                )
+            elif self._spec_multi_layer:
                 from sgl_jax.srt.speculative.multi_layer_eagle_worker import (
                     MultiLayerEAGLEWorker as _SpecWorkerCls,
                 )
@@ -1379,6 +1383,8 @@ class Scheduler(
             ret["speculative_algorithm"] = "STANDALONE"
             ret["standalone"] = self.standalone_worker.snapshot()
         ret["last_gen_throughput"] = self.last_gen_throughput
+        ret["speculative_verified_requests"] = self.cum_spec_accept_count
+        ret["speculative_accepted_tokens"] = self.cum_spec_accept_length
         ret["avg_spec_accept_length"] = compute_avg_spec_accept_length(
             self.cum_spec_accept_length, self.cum_spec_accept_count
         )
@@ -1986,7 +1992,7 @@ class Scheduler(
                 elif (
                     self.enable_overlap
                     and self.spec_algorithm is not None
-                    and self.spec_algorithm.is_eagle3()
+                    and self.spec_algorithm.is_recurrent_draft()
                     and any(
                         info.reqs
                         and (

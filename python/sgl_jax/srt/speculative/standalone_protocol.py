@@ -27,6 +27,11 @@ class GenerateRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class GenerateBatchRequest:
+    requests: tuple[GenerateRequest, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class PlanRequest:
     key: RequestKey
     round_id: int
@@ -61,6 +66,7 @@ class ShutdownRequest:
 type DraftCommand = (
     OpenRequest
     | GenerateRequest
+    | GenerateBatchRequest
     | PlanRequest
     | OutcomeMessage
     | DiscardRequest
@@ -76,6 +82,14 @@ class CandidateMessage:
     candidates: tuple[int, ...]
     complete: bool = False
     failed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class BranchCandidateMessage:
+    key: RequestKey
+    round_id: int
+    outcome_tokens: tuple[int, ...]
+    candidates: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,5 +119,10 @@ class StoppedMessage:
 
 
 type DraftEvent = (
-    CandidateMessage | ReadyMessage | SnapshotMessage | ErrorMessage | StoppedMessage
+    CandidateMessage
+    | BranchCandidateMessage
+    | ReadyMessage
+    | SnapshotMessage
+    | ErrorMessage
+    | StoppedMessage
 )

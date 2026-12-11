@@ -255,3 +255,117 @@ def test_verify_publishes_device_lengths_for_recurrent_draft(monkeypatch, dp_siz
         )
     assert ready is lengths
     assert runner._sampler_step == 1
+
+
+@pytest.mark.parametrize("ranked", [False, True])
+@pytest.mark.parametrize("bootstrap,prefix_width", [(False, 4), (True, 1), (True, 3)])
+@pytest.mark.parametrize("accepted", [0, 1, 2, 3])
+def test_standalone_recurrent_positions_and_page_boundary(
+    monkeypatch, bootstrap, accepted, ranked, prefix_width
+):
+    """A full Draft's RoPE position must equal its actual KV write position.
+
+    Exercise every acceptance length, a page crossing, and an inactive row
+    through the production recurrent JIT body; EAGLE's shifted layout would
+    violate this invariant.
+    """
+    from types import SimpleNamespace
+
+    import jax.numpy as jnp
+
+    from sgl_jax.srt.layers.logits_processor import LogitsMetadata
+    from sgl_jax.srt.model_executor.forward_batch_info import (
+        CaptureHiddenMode,
+        ForwardMode,
+    )
+    from sgl_jax.srt.speculative import draft_extend_fused as fused
+
+    calls = []
+
+    def model(batch, pools, logits):
+        metadata = batch.attn_backend.forward_metadata
+        width = 1 if batch.forward_mode == ForwardMode.DECODE else prefix_width
+        calls.append((batch.positions, metadata.seq_lens, metadata.page_indices))
+        hidden = batch.positions[:, None].astype(jnp.float32)
+        selected = (
+            batch.positions
+            if width == 1
+            else batch.positions.reshape(2, width)[:, width - 1 if bootstrap else accepted]
+        )
+        scores = jax.nn.one_hot(selected % 32, 32)
+        return SimpleNamespace(hidden_states=hidden, next_token_logits=scores), (), None, None
+
+    monkeypatch.setattr(fused.nnx, "merge", lambda *_: model)
+    body = fused._build_eagle3_recurrent_draft_extend(
+        3,
+        1,
+        standalone=True,
+        bootstrap=bootstrap,
+        candidate_ranker=(lambda logits: jax.lax.top_k(logits, 2)[1]) if ranked else None,
+    ).__wrapped__
+
+    @jax.jit
+    def run():
+        calls.clear()
+        anchor = 6  # crosses the page boundary at 8
+        width = prefix_width
+        batch = SimpleNamespace(
+            seq_lens=jnp.array([anchor + (prefix_width if bootstrap else 1), 0], dtype=jnp.int32),
+            positions=jnp.concatenate(
+                [jnp.arange(anchor, anchor + width), jnp.zeros(width, jnp.int32)]
+            ),
+            input_ids=jnp.zeros(2 * width, jnp.int32),
+            extend_seq_lens=jnp.array([width, 0], jnp.int32),
+            forward_mode=ForwardMode.EXTEND,
+            spec_info=SimpleNamespace(),
+            attn_backend=SimpleNamespace(
+                page_size=4,
+                forward_metadata=FlashAttentionMetadata(page_indices=jnp.array([10, 11, 12, 13])),
+            ),
+        )
+        logits = LogitsMetadata(
+            forward_mode=ForwardMode.EXTEND,
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+            accept_lens=None if bootstrap else jnp.array([accepted + 1, 0]),
+        )
+        result = body(
+            None,
+            jax.tree.structure(None),
+            [],
+            batch,
+            SimpleNamespace(replace_all=lambda _: None),
+            logits,
+            None,
+            jnp.array([width - 1, width - 1]),
+            jnp.array([anchor, 0]),
+            jnp.array([16, 0]),
+            jnp.zeros(2, jnp.int32),
+            jnp.array([anchor + (prefix_width if bootstrap else accepted + 2), 0]),
+            None,
+            None,
+            None,
+            None,
+            num_steps=3,
+            update_relay=False,
+            dp_size=1,
+        )
+        return result[1], tuple(calls)
+
+    with jax.set_mesh(_explicit_mesh(1)):
+        chain, recorded = run()
+    first = 6 if bootstrap else 7
+    width = prefix_width
+    np.testing.assert_array_equal(recorded[0][0][:width], np.arange(first, first + width))
+    assert int(recorded[0][1][0]) == first + width
+    next_position = 6 + prefix_width if bootstrap else 8 + accepted
+    for step in (1, 2):
+        position = next_position + step - 1
+        assert int(recorded[step][0][0]) == position
+        assert int(recorded[step][1][0]) == position + 1
+        assert int(recorded[step][1][1]) == 0
+        np.testing.assert_array_equal(
+            recorded[step][2][: (position + 4) // 4], [10, 11, 12, 13][: (position + 4) // 4]
+        )
+    assert chain.shape == ((2, 3, 2) if ranked else (2, 3))
+    if ranked:
+        assert int(chain[0, 0, 0]) == first + (prefix_width - 1 if bootstrap else accepted)

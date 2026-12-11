@@ -72,10 +72,14 @@ class SpeculativeAlgorithm(IntEnum):
             SpeculativeAlgorithm.EAGLE,
             SpeculativeAlgorithm.EAGLE3,
             SpeculativeAlgorithm.NEXTN,
+            SpeculativeAlgorithm.STANDALONE,
         )
 
     def is_eagle3(self):
         return self == SpeculativeAlgorithm.EAGLE3
+
+    def is_recurrent_draft(self):
+        return self.is_eagle3() or self.is_standalone()
 
     def is_nextn(self):
         return self == SpeculativeAlgorithm.NEXTN

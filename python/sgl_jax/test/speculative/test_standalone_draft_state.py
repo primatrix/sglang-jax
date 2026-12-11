@@ -113,7 +113,7 @@ def test_changed_window_and_truncated_output_cannot_select_wrong_branch():
     request.prepare_branches(4)
     assert set(request.branches) == {(0, 111), (1, 12)}
     request.pending_outcome = (1, 12)
-    assert request.commit([11]) == "branch_misses"
+    assert request.commit([11]) == "continuation_hits"
     assert request.active is not old
     assert request.active.stream.committed == [10, 11]
 
@@ -133,3 +133,22 @@ def test_ngram_uses_only_confirmed_history():
     assert ngram_proposals([1, 2, 3, 4, 7, 8, 1, 2, 3, 4], 3) == [7, 8, 1]
     assert ngram_proposals([9], 3) == []
     assert ngram_proposals([1, 2, 3], 3) == []
+
+
+def test_inflight_suffix_rebase_requires_ancestor_and_matching_tokens():
+    from collections import deque
+
+    from sgl_jax.srt.speculative.standalone_draft_state import DraftNode, DraftRequest
+
+    old = DraftNode(DraftStream([10], 4))
+    request = DraftRequest(old)
+    request.commit([11])  # Target advanced while old's model forward was pending.
+    old.stream.candidates = deque([11, 12, 13, 14])
+    old.predictions = {i: (10 + i, 110 + i) for i in range(1, 5)}
+    assert request.rebase_inflight(old)
+    assert list(request.active.stream.candidates) == [12, 13, 14]
+    assert request.active.predictions == {i: old.predictions[i] for i in (2, 3, 4)}
+    request.commit([99])
+    assert not request.rebase_inflight(old)
+    stranger = DraftNode(DraftStream([10, 11, 99], 4, deque([100])))
+    assert not request.rebase_inflight(stranger)

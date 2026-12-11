@@ -21,6 +21,7 @@ from sgl_jax.srt.speculative.standalone_draft_state import (
     DraftStream,
 )
 from sgl_jax.srt.speculative.standalone_protocol import (
+    BranchCandidateMessage,
     CandidateMessage,
     DiscardRequest,
     ErrorMessage,
@@ -101,6 +102,7 @@ def bare_worker(mode="ssd"):
     worker_cls = module.SSDDraftEngine if mode == "ssd" else module.SerialDraftEngine
     worker = object.__new__(worker_cls)
     worker.condition = threading.Condition()
+    worker.producer = None
     worker.stopping = False
     worker.stats = Counter()
     worker.capacity = 4
@@ -109,6 +111,7 @@ def bare_worker(mode="ssd"):
     worker.draft_batch_limit = 16
     worker.draft_token_limit = 64
     worker.publish = lambda *_args: None
+    worker.publish_branch = lambda *_args: None
     worker.draft_pool, worker.draft_allocator, worker.draft_kv = pool, allocator, kv
     worker.draft = SimpleNamespace(
         max_req_len=128,
@@ -723,3 +726,416 @@ def test_next_reservation_pressure_keeps_current_forward_valid():
     assert len(node.processed) == 512
     worker.draft_kv.free(node)
     assert worker.draft_allocator.available_size() == 512
+
+
+def test_serial_requests_are_batched_by_depth_with_independent_lengths(monkeypatch):
+    worker = bare_worker("serial")
+    worker.requests = {str(i): DraftRequest(DraftNode(DraftStream([10 + i], 4))) for i in range(4)}
+    batches = []
+
+    def predict(_draft, batch):
+        batches.append(batch.real_bs)
+        ends = (
+            np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+            if batch.extend_seq_lens is not None
+            else np.arange(batch.real_bs)
+        )
+        return batch.input_ids[ends] + 1, 0
+
+    monkeypatch.setattr(module, "_predict", predict)
+    result = worker.generate_batch([(str(i), 0, count) for i, count in enumerate([3, 1, 2, 3])])
+    assert batches == [4, 3, 2]
+    assert result == [
+        ((11, 12, 13), False),
+        ((12,), False),
+        ((13, 14), False),
+        ((14, 15, 16), False),
+    ]
+    assert worker.stats["draft_rows"] == 9
+    assert worker.stats["draft_forwards"] == 3
+    worker.commit("0", 0, [11, 99], 1, 99)
+    assert worker.requests["0"].active.processed == [10, 11]
+    assert worker.generate_batch([("0", 1, 1)])[0] == ((100,), False)
+    for key in list(worker.requests):
+        worker.discard(key)
+    assert worker.draft_allocator.available_size() == 512
+
+
+def test_serial_batch_chunks_prefill_without_publishing_intermediate_tokens(monkeypatch):
+    worker = bare_worker("serial")
+    worker.prefill_chunk = 2
+    worker.requests["r"].active.stream.committed = [10, 20, 30, 40, 50]
+    seen = []
+
+    def predict(_draft, batch):
+        seen.append(batch.real_input_ids_len)
+        return np.array([int(batch.input_ids[batch.real_input_ids_len - 1]) + 1]), 0
+
+    monkeypatch.setattr(module, "_predict", predict)
+    assert worker.generate("r", 0, 2) == ((51, 52), False)
+    assert seen == [2, 2, 1, 1]
+    assert worker.stats["draft_published"] == 2
+    worker.discard("r")
+
+
+def test_ssd_promoted_ready_branch_is_published_without_another_forward():
+    worker = bare_worker()
+    state = worker.requests["r"]
+    branch = DraftNode(DraftStream([10, 99], 4))
+    branch.stream.candidates.extend([100, 101, 102])
+    state.branches[(0, 99)] = branch
+    published = []
+    worker.publish = lambda *args: published.append(args)
+    worker.commit("r", 0, [99], 0, 99)
+    assert published == [("r", 1, (100, 101, 102), False, False)]
+    assert worker.stats["branch_candidate_publications"] == 1
+
+
+def test_ssd_batches_all_request_active_paths_before_branches(monkeypatch):
+    worker = bare_worker()
+    worker.draft_batch_limit = 2
+    worker.requests["s"] = DraftRequest(DraftNode(DraftStream([20], 4)))
+    worker.requests["r"].branches[(0, 99)] = DraftNode(DraftStream([10, 99], 4))
+    entered, release = threading.Event(), threading.Event()
+    first = []
+
+    def predict(_draft, batch, top_k=2):
+        if not first:
+            first.extend(batch.input_ids[: batch.real_bs].tolist())
+            entered.set()
+            assert release.wait(5)
+        return np.tile(np.array([[30, 40]]), (batch.real_bs, 1)), 0
+
+    monkeypatch.setattr(module, "_predict_async", predict)
+    worker.producer = threading.Thread(target=worker._produce)
+    worker.producer.start()
+    try:
+        assert entered.wait(5)
+        assert first == [10, 20]
+    finally:
+        with worker.condition:
+            worker.stopping = True
+        release.set()
+        worker.close()
+    assert worker.draft_allocator.available_size() == 512
+
+
+def test_draft_precompile_warms_both_paths_and_releases_all_kv(monkeypatch):
+    worker = bare_worker()
+    worker.draft.get_precompile_paddings = lambda: ([4, 16], [1, 4], [128, 512])
+    seen = []
+
+    def predict(_draft, batch, top_k=1):
+        seen.append((batch.real_bs, batch.real_input_ids_len, top_k))
+        return np.zeros((batch.real_bs, top_k), dtype=np.int32), 0
+
+    monkeypatch.setattr(module, "_predict", predict)
+    worker._precompile_draft()
+    assert (1, 1, 2) in seen and (4, 4, 2) in seen and (4, 16, 2) in seen
+    assert not worker.draft_kv.references
+    assert worker.draft_allocator.available_size() == 512
+    assert worker.draft_pool.available_size() == 32
+
+
+def test_serial_transport_sends_one_batched_generation_and_routes_each_result(monkeypatch):
+    from sgl_jax.srt.speculative.standalone_protocol import (
+        GenerateBatchRequest,
+        GenerateRequest,
+    )
+    from sgl_jax.srt.speculative.standalone_transport import SerialDraftTransport
+
+    transport = object.__new__(SerialDraftTransport)
+    transport._engine = bare_worker("serial")
+    transport._engine.requests.clear()
+    transport._events = Queue()
+    transport._keys = {}
+    transport._closed = False
+    keys = [RequestKey("client", str(i), 1) for i in range(3)]
+    for i, key in enumerate(keys):
+        transport.send(OpenRequest(key, (10 + i,)))
+    batches = []
+
+    def predict(_draft, batch):
+        batches.append(batch.real_bs)
+        return batch.input_ids[: batch.real_bs] + 1, 0
+
+    monkeypatch.setattr(module, "_predict", predict)
+    transport.send(GenerateBatchRequest(tuple(GenerateRequest(key, 0, 2) for key in keys)))
+    assert batches == [3, 3]
+    for i, key in enumerate(keys):
+        result = transport.receive(timeout=1)
+        assert result == CandidateMessage(key, 0, (11 + i, 12 + i), complete=True)
+    transport.close()
+
+
+def test_serial_batch_error_notifies_every_waiting_request(monkeypatch):
+    from sgl_jax.srt.speculative.standalone_protocol import (
+        GenerateBatchRequest,
+        GenerateRequest,
+    )
+    from sgl_jax.srt.speculative.standalone_transport import SerialDraftTransport
+
+    transport = object.__new__(SerialDraftTransport)
+    transport._engine = bare_worker("serial")
+    transport._engine.requests.clear()
+    transport._events = Queue()
+    transport._keys = {}
+    transport._closed = False
+    keys = [RequestKey("client", str(i), 1) for i in range(2)]
+    for key in keys:
+        transport.send(OpenRequest(key, (10,)))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected batched failure")
+
+    monkeypatch.setattr(module, "_predict", fail)
+    transport.send(GenerateBatchRequest(tuple(GenerateRequest(key, 0, 3) for key in keys)))
+    for key in keys:
+        event = transport.receive(timeout=1)
+        assert isinstance(event, ErrorMessage) and event.key == key
+    assert transport._engine.draft_allocator.available_size() == 512
+    transport.close()
+
+
+@pytest.mark.parametrize("page_size", [4, 8])
+def test_tail_copy_preserves_prefix_and_isolates_branch_writes(page_size):
+    pool, allocator, kv = memory(page_size)
+    data = np.full((512 // page_size + 1, page_size), -1, dtype=np.int32)
+    kv.copy_pages = lambda src, dst: data.__setitem__(dst, data[src].copy())
+    source = DraftNode(DraftStream(list(range(13)), 4))
+    assert kv.initialize(source)
+    slots = kv.allocate([source], [source.stream.committed])
+    data.reshape(-1)[slots] = source.stream.committed
+    children = []
+    for token in [90, 91]:
+        child = DraftNode(DraftStream(list(range(10)) + [token], 4), source)
+        assert kv.initialize(child)
+        assert child.processed == list(range(10))
+        child_slots = pool.read(child.req_pool_idx, 10)
+        np.testing.assert_array_equal(data.reshape(-1)[child_slots], np.arange(10))
+        slot = kv.allocate([child], [[token]])
+        data.reshape(-1)[slot] = token
+        children.append(child)
+    for child, token in zip(children, [90, 91]):
+        np.testing.assert_array_equal(
+            data.reshape(-1)[pool.read(child.req_pool_idx, 11)], list(range(10)) + [token]
+        )
+    np.testing.assert_array_equal(data.reshape(-1)[slots], np.arange(13))
+    for node in [source, *children]:
+        kv.free(node)
+    assert not kv.references
+    assert allocator.available_size() == 512
+
+
+def test_delayed_candidate_rebase_requires_exact_confirmed_prefix():
+    key = RequestKey("client", "rid", 1)
+    state = _TargetRequest(key, [10, 11, 12], round_id=2, round_starts={0: 1, 1: 2})
+    assert state.receive_candidates(CandidateMessage(key, 0, (11, 12, 13)))
+    assert state.candidates == (13,)
+    assert not state.receive_candidates(CandidateMessage(key, 0, (11, 99, 13)))
+    assert not state.receive_candidates(CandidateMessage(key, 0, (11, 12)))
+    assert state.receive_candidates(CandidateMessage(key, 1, (12, 13, 14)))
+    assert state.candidates == (13, 14)
+    assert state.receive_candidates(CandidateMessage(key, 2, (13,)))
+    assert state.candidates == (13, 14)
+
+
+def test_committed_draft_suffix_survives_node_replacement():
+    from collections import deque
+
+    old = DraftNode(DraftStream([10], 4, deque([11, 12, 13])))
+    state = DraftRequest(old)
+    assert state.commit([11]) == "continuation_hits"
+    assert state.active is not old
+    assert list(state.active.stream.candidates) == [12, 13]
+    assert list(old.stream.candidates) == [11, 12, 13]
+    assert state.commit([99]) == "branch_misses"
+    assert not state.active.stream.candidates
+    assert not state.active.external_candidates
+
+
+def test_batched_device_page_copy_preserves_source_and_other_pages():
+    import jax.numpy as jnp
+
+    buffers = [jnp.arange(8 * 4).reshape(8, 4) + layer * 100 for layer in range(2)]
+    expected = [np.asarray(b).copy() for b in buffers]
+    for array in expected:
+        array[[5, 6]] = array[[1, 2]]
+    actual = module._copy_draft_pages(buffers, np.array([1, 2]), np.array([5, 6]))
+    for left, right in zip(actual, expected):
+        np.testing.assert_array_equal(left, right)
+
+
+def test_recurrent_draft_drains_retired_batch_before_reusing_kv(monkeypatch):
+    worker = bare_worker()
+    worker.use_recurrent = True
+    entered, resume = threading.Event(), threading.Event()
+    batches = []
+
+    def predict(draft, batch, allocated, steps):
+        assert steps > 1
+        batches.append(steps)
+        ends = (
+            np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+            if batch.extend_seq_lens is not None
+            else np.arange(batch.real_bs)
+        )
+        tokens = batch.input_ids[ends]
+        result = np.zeros((len(tokens), steps, 2), dtype=np.int32)
+        for depth in range(steps):
+            result[:, depth, 0] = tokens + depth + 1
+            result[:, depth, 1] = tokens + depth + 101
+        if len(batches) == 1:
+            entered.set()
+            assert resume.wait(5)
+        return result, 0
+
+    def predict_single(draft, batch, top_k):
+        ends = (
+            np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+            if batch.extend_seq_lens is not None
+            else np.arange(batch.real_bs)
+        )
+        tokens = batch.input_ids[ends] + 1
+        return np.stack([tokens, tokens + 100], axis=1), 0
+
+    monkeypatch.setattr(module, "_predict_async", predict_single)
+    monkeypatch.setattr(module, "_predict_recurrent_async", predict)
+    worker.producer = threading.Thread(target=worker._produce)
+    worker.producer.start()
+    try:
+        assert entered.wait(5)
+        with worker.condition:
+            old = worker.requests["r"].active
+            worker.commit("r", 0, [99])
+            assert worker.requests["r"].active.source is old
+            resume.set()
+            assert worker.condition.wait_for(
+                lambda: worker.requests["r"].active.stream.ahead >= 4, timeout=5
+            )
+            node = worker.requests["r"].active
+            assert list(node.stream.candidates) == [100, 101, 102, 103]
+            assert node.processed == [10, 99, 100, 101, 102]
+            assert worker.stats["draft_discarded"] > 0
+    finally:
+        resume.set()
+        worker.close()
+    assert worker.draft_allocator.available_size() == 512
+    assert not worker.draft_kv.references
+
+
+def test_tail_copy_allocation_failure_can_retry_without_reference_leak():
+    pool, allocator, kv = memory(4)
+    kv.copy_pages = lambda src, dst: None
+    source = DraftNode(DraftStream([10, 11, 12], 4))
+    kv.initialize(source)
+    kv.allocate([source], [[10, 11, 12]])
+    occupied = allocator.alloc(508)
+    before = dict(kv.references)
+    child = DraftNode(DraftStream([10, 11, 99], 4), source)
+    assert not kv.initialize(child)
+    assert child.req_pool_idx is None and not child.processed
+    assert child.source is source
+    assert dict(kv.references) == before
+    allocator.free(occupied)
+    assert kv.initialize(child)
+    assert child.processed == [10, 11]
+    kv.free(source)
+    kv.free(child)
+    assert not kv.references
+    assert allocator.available_size() == 512
+    assert pool.available_size() == 32
+
+
+def test_device_page_copy_with_explicit_tp_sharding():
+    import jax
+    from jax.sharding import AxisType, Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    mesh = Mesh(
+        np.array(jax.devices()).reshape(1, -1),
+        ("data", "tensor"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),
+    )
+    sharding = NamedSharding(mesh, P("data", None, "tensor", None, None))
+    original = np.arange(8 * 4 * 8 * 2 * 2, dtype=np.float32).reshape(8, 4, 8, 2, 2)
+    expected = original.copy()
+    expected[[5, 6]] = original[[1, 2]]
+    with jax.set_mesh(mesh):
+        buffer = jax.device_put(original, sharding)
+        copied = module._copy_draft_pages([buffer], np.array([1, 2]), np.array([5, 6]))[0]
+    assert copied.sharding == sharding
+    np.testing.assert_array_equal(copied, expected)
+
+
+def test_recurrent_precompile_covers_buckets_and_releases_all_kv(monkeypatch):
+    worker = bare_worker()
+    calls = []
+
+    def predict(draft, batch, allocated, steps):
+        calls.append((batch.real_bs, steps))
+        np.testing.assert_array_equal(batch.seq_lens, np.ones(batch.real_bs))
+        np.testing.assert_array_equal(allocated, np.full(batch.real_bs, 4))
+        return np.zeros((batch.real_bs, steps, 2), np.int32), 0
+
+    monkeypatch.setattr(module, "_predict_recurrent_async", predict)
+    worker._precompile_recurrent()
+    assert calls == [(1, 4), (4, 4), (16, 4)]
+    assert not worker.draft_kv.references
+    assert worker.draft_allocator.available_size() == 512
+
+
+def test_target_promotes_eager_branch_without_draft_round_trip():
+    worker, _ = bare_verifier()
+    state = worker.requests["r"]
+    assert state.receive_branch(BranchCandidateMessage(state.key, 0, (11, 99), (100, 101, 102)))
+    assert state.candidates == (11, 12, 13)
+    req = SimpleNamespace(rid="r", output_ids=[11, 99], finished=lambda: False)
+    worker.commit(req, 0)
+    assert state.round_id == 1
+    assert state.candidates == (100, 101, 102)
+    assert worker.stats["eager_branch_hits"] == 1
+    assert not state.branch_candidates
+    assert isinstance(worker.transport.messages[-1], OutcomeMessage)
+
+
+def test_late_branch_requires_exact_outcome_and_new_generation():
+    key = RequestKey("client", "request", 1)
+    state = _TargetRequest(key, [10, 11, 99, 100], round_id=2, round_starts={0: 1})
+    assert not state.receive_branch(BranchCandidateMessage(key, 0, (11, 98), (100, 101)))
+    assert state.receive_branch(BranchCandidateMessage(key, 0, (11, 99), (100, 101, 102)))
+    assert state.candidates == (101, 102)
+    assert not state.receive_branch(BranchCandidateMessage(key, 3, (5,), (6,)))
+
+
+def test_producer_publishes_branch_before_target_outcome(monkeypatch):
+    worker = bare_worker()
+    published = []
+    event = threading.Event()
+
+    def predict(draft, batch, top_k):
+        ends = (
+            np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+            if batch.extend_seq_lens is not None
+            else np.arange(batch.real_bs)
+        )
+        tokens = batch.input_ids[ends] + 1
+        return np.stack([tokens, tokens + 100], axis=1), 0
+
+    def publish(*args):
+        published.append(args)
+        event.set()
+
+    worker.publish_branch = publish
+    monkeypatch.setattr(module, "_predict_async", predict)
+    worker.producer = threading.Thread(target=worker._produce)
+    worker.producer.start()
+    try:
+        assert event.wait(5)
+        key, round_id, outcome, candidates = published[0]
+        assert key == "r" and round_id == 0
+        assert worker.requests["r"].round_id == 0
+        assert outcome and candidates[0] == outcome[-1] + 1
+    finally:
+        worker.close()
+    assert not worker.draft_kv.references

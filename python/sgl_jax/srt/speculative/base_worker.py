@@ -93,7 +93,7 @@ class BaseSpecWorker:
             self.speculative_algorithm.is_nextn() and can_use_linear_fused_verify
         )
         self._can_use_fused_eagle3_verify = (
-            self.speculative_algorithm.is_eagle3()
+            self.speculative_algorithm.is_recurrent_draft()
             and can_use_linear_fused_verify
             and server_args.attention_backend == "fa"
             and os.getenv("SGL_JAX_DISABLE_FUSED_EAGLE3_RECURRENT_DRAFT") != "1"
@@ -127,7 +127,11 @@ class BaseSpecWorker:
             self.req_to_token_pool,
             dp_size=self.server_args.dp_size,
             num_steps=self.speculative_num_steps,
-            hidden_size=self.target_worker.model_config.hidden_size,
+            hidden_size=(
+                self.draft_worker.model_config.hidden_size
+                if self.speculative_algorithm.is_standalone()
+                else self.target_worker.model_config.hidden_size
+            ),
             hidden_dtype=hidden_dtype,
         )
 

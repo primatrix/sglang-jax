@@ -9,7 +9,7 @@ import queue
 import threading
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import jax
@@ -27,9 +27,11 @@ from sgl_jax.srt.speculative.standalone_draft_state import (
     verify_greedy,
 )
 from sgl_jax.srt.speculative.standalone_protocol import (
+    BranchCandidateMessage,
     CandidateMessage,
     DiscardRequest,
     ErrorMessage,
+    GenerateBatchRequest,
     GenerateRequest,
     OpenRequest,
     OutcomeMessage,
@@ -71,6 +73,46 @@ class _TargetRequest:
     failed: bool = False
     generate_requested: bool = False
     pending_outcome: tuple[int, int] | None = None
+    round_starts: dict[int, int] = field(default_factory=dict)
+    branch_candidates: dict[tuple[int, ...], tuple[int, ...]] = field(default_factory=dict)
+
+    def receive_branch(self, event: BranchCandidateMessage) -> bool:
+        if event.round_id == self.round_id:
+            old = self.branch_candidates.get(event.outcome_tokens, ())
+            if len(event.candidates) >= len(old):
+                self.branch_candidates[event.outcome_tokens] = event.candidates
+            return True
+        start = self.round_starts.get(event.round_id)
+        if start is None or len(self.committed) - start < len(event.outcome_tokens):
+            return False
+        return self.receive_candidates(
+            CandidateMessage(
+                event.key,
+                event.round_id,
+                event.outcome_tokens + event.candidates,
+            )
+        )
+
+    def receive_candidates(self, event: CandidateMessage) -> bool:
+        if event.round_id == self.round_id:
+            candidates = event.candidates
+        else:
+            start = self.round_starts.get(event.round_id)
+            if start is None or event.failed:
+                return False
+            confirmed = tuple(self.committed[start:])
+            if event.candidates[: len(confirmed)] != confirmed:
+                return False
+            candidates = event.candidates[len(confirmed) :]
+            if not candidates:
+                return False
+        # A delayed shorter publication must not replace a longer usable chain.
+        if len(candidates) >= len(self.candidates):
+            self.candidates = candidates
+        if event.round_id == self.round_id:
+            self.candidate_complete = event.complete
+            self.failed = event.failed
+        return True
 
 
 class StandaloneWorker:
@@ -116,10 +158,10 @@ class StandaloneWorker:
             )
         self.transport = transport
         try:
-            ready = self.transport.receive(timeout=600)
+            ready = self.transport.receive(timeout=1800)
         except queue.Empty as exc:
             self.transport.close()
-            raise TimeoutError("Standalone Draft did not become ready within 600 seconds") from exc
+            raise TimeoutError("Standalone Draft did not become ready within 1800 seconds") from exc
         if isinstance(ready, ErrorMessage):
             self.transport.close()
             raise RuntimeError(f"Standalone Draft failed during {ready.operation}:\n{ready.detail}")
@@ -172,16 +214,22 @@ class StandaloneWorker:
                     self.condition.notify_all()
                 return
             with self.condition:
-                if isinstance(event, CandidateMessage):
+                if isinstance(event, BranchCandidateMessage):
+                    state = self.requests.get(event.key.rid)
+                    if state is not None and state.key == event.key and state.receive_branch(event):
+                        self.stats["eager_branch_messages"] += 1
+                    else:
+                        self.stats["stale_branch_messages"] += 1
+                elif isinstance(event, CandidateMessage):
                     state = self.requests.get(event.key.rid)
                     if (
                         state is not None
                         and state.key == event.key
-                        and state.round_id == event.round_id
+                        and state.receive_candidates(event)
                     ):
-                        state.candidates = event.candidates
-                        state.candidate_complete = event.complete
-                        state.failed = event.failed
+                        self.stats["model_candidate_messages"] += 1
+                        if event.round_id != state.round_id:
+                            self.stats["rebased_candidate_messages"] += 1
                     else:
                         self.stats["stale_candidate_messages"] += 1
                 elif isinstance(event, SnapshotMessage):
@@ -238,9 +286,21 @@ class StandaloneWorker:
             if req.finished():
                 del self.requests[req.rid]
             else:
+                state.round_starts[state.round_id] = len(state.committed)
+                if len(state.round_starts) > 32:
+                    del state.round_starts[min(state.round_starts)]
                 state.committed.extend(tokens)
                 state.round_id += 1
-                state.candidates = ()
+                state.candidates = (
+                    state.candidates[len(tokens) :]
+                    if state.candidates[: len(tokens)] == tokens
+                    else ()
+                )
+                branch = state.branch_candidates.get(tokens, ())
+                if len(branch) > len(state.candidates):
+                    state.candidates = branch
+                    self.stats["eager_branch_hits"] += 1
+                state.branch_candidates.clear()
                 state.candidate_complete = False
                 state.failed = False
                 state.generate_requested = False
@@ -310,10 +370,11 @@ class StandaloneWorker:
                     if state is not None and limit and not state.generate_requested:
                         state.generate_requested = True
                         commands.append(GenerateRequest(state.key, state.round_id, limit))
-        for command in commands:
-            self.transport.send(command)
         if commands:
-            self._wait_for_serial(states)
+            self.transport.send(GenerateBatchRequest(tuple(commands)))
+            self._wait_for_serial(
+                [state for state, limit in zip(states, limits, strict=True) if limit]
+            )
 
         with self.condition:
             waiting = [
@@ -330,6 +391,7 @@ class StandaloneWorker:
             plans = []
             for state, limit in zip(states, limits, strict=True):
                 ready = list(state.candidates[:limit]) if state is not None else []
+                self.stats["model_candidates"] += len(ready)
                 if state is not None and not ready and limit:
                     ready = ngram_proposals(state.committed, limit)
                     self.stats["ngram_candidates"] += len(ready)
@@ -371,6 +433,7 @@ class StandaloneWorker:
         )
         with jax.profiler.TraceAnnotation("ssd_target_verify"):
             predictions, misses = _predict(self.target, work)
+            self.stats["target_compile_misses"] += misses
 
         offset = 0
         outputs, accepted = [], []

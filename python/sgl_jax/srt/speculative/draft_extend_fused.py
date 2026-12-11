@@ -923,9 +923,26 @@ def _map_eagle3_token_ids(token_ids, hot_token_ids):
     return hot_token_ids[token_ids]
 
 
-def _build_eagle3_recurrent_draft_extend(num_steps: int, topk: int):
-    """Build EAGLE3 draft-extend followed by recurrent one-token draft steps."""
+def _build_eagle3_recurrent_draft_extend(
+    num_steps: int,
+    topk: int,
+    *,
+    standalone: bool = False,
+    bootstrap: bool = False,
+    candidate_ranker=None,
+):
+    """Build recurrent Draft steps; an optional ranker returns SSD branch choices."""
     assert topk == 1, "Fused recurrent EAGLE3 draft extend only supports topk=1"
+
+    def select_tokens(logits, hot_token_ids):
+        if candidate_ranker is None:
+            raw, mapped = _eagle3_raw_and_mapped_token_from_logits(logits, hot_token_ids)
+            return raw, mapped
+        ranked = candidate_ranker(logits)
+        token = ranked[:, 0]
+        if hot_token_ids is not None:
+            token = _map_eagle3_token_ids(token, hot_token_ids)
+        return ranked, token
 
     from sgl_jax.srt.model_executor.forward_batch_info import (
         CaptureHiddenMode,
@@ -964,11 +981,16 @@ def _build_eagle3_recurrent_draft_extend(num_steps: int, topk: int):
         base_metadata = forward_batch.attn_backend.forward_metadata
 
         valid_draft_slots = draft_verify_seq_lens > 0
-        forward_batch.seq_lens = jnp.where(
-            valid_draft_slots,
-            draft_verify_seq_lens + num_steps,
-            jnp.zeros_like(draft_verify_seq_lens),
-        )
+        if not bootstrap:
+            # EAGLE consumes shifted tokens; a full Draft stores each predicted
+            # token at its actual position, one after the verified input.
+            forward_batch.seq_lens = jnp.where(
+                valid_draft_slots,
+                draft_verify_seq_lens + num_steps + (2 if standalone else 0),
+                jnp.zeros_like(draft_verify_seq_lens),
+            )
+            if standalone:
+                forward_batch.positions = forward_batch.positions + 1
         forward_batch.attn_backend.forward_metadata = _make_draft_extend_metadata(
             base_metadata,
             forward_batch.seq_lens,
@@ -996,7 +1018,7 @@ def _build_eagle3_recurrent_draft_extend(num_steps: int, topk: int):
             last_idx,
         )
 
-        raw_token, token = _eagle3_raw_and_mapped_token_from_logits(
+        raw_token, token = select_tokens(
             output.next_token_logits,
             hot_token_ids,
         )
@@ -1019,11 +1041,11 @@ def _build_eagle3_recurrent_draft_extend(num_steps: int, topk: int):
         for step in range(1, num_steps):
             decode_seq_lens = jnp.where(
                 valid_draft_slots,
-                next_new_seq_lens + step - 1,
+                next_new_seq_lens + step - (0 if standalone else 1),
                 jnp.zeros_like(next_new_seq_lens),
             )
             forward_batch.input_ids = token
-            forward_batch.positions = decode_seq_lens
+            forward_batch.positions = decode_seq_lens - (1 if standalone else 0)
             forward_batch.seq_lens = decode_seq_lens
             forward_batch.spec_info.hidden_states = hidden
             forward_batch.attn_backend.forward_metadata = _make_eagle3_decode_metadata(
@@ -1040,7 +1062,7 @@ def _build_eagle3_recurrent_draft_extend(num_steps: int, topk: int):
                 logits_metadata,
             )
             memory_pools.replace_all(pool_updates)
-            raw_token, token = _eagle3_raw_and_mapped_token_from_logits(
+            raw_token, token = select_tokens(
                 output.next_token_logits,
                 hot_token_ids,
             )
@@ -2079,6 +2101,7 @@ def launch_eagle3_recurrent_draft_extend_for_decode(
             _build_eagle3_recurrent_draft_extend(
                 num_steps=draft_worker.speculative_num_steps,
                 topk=draft_worker.topk,
+                standalone=draft_worker.speculative_algorithm.is_standalone(),
             )
         )
 

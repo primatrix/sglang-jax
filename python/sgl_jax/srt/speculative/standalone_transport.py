@@ -22,6 +22,7 @@ from sgl_jax.srt.speculative.standalone_protocol import (
     DraftCommand,
     DraftEvent,
     ErrorMessage,
+    GenerateBatchRequest,
     GenerateRequest,
     OpenRequest,
     OutcomeMessage,
@@ -85,22 +86,24 @@ class SerialDraftTransport:
                     self._engine.discard(previous)
                 self._keys[identity] = message.key
                 self._engine.open(message.key, message.prefix)
-            elif isinstance(message, GenerateRequest):
-                identity = (message.key.client_id, message.key.rid)
-                if self._keys.get(identity) != message.key:
-                    return
-                candidates, failed = self._engine.generate(
-                    message.key, message.round_id, message.count
+            elif isinstance(message, (GenerateRequest, GenerateBatchRequest)):
+                requests = (
+                    message.requests if isinstance(message, GenerateBatchRequest) else (message,)
                 )
-                self._events.put(
-                    CandidateMessage(
-                        message.key,
-                        message.round_id,
-                        candidates,
-                        complete=True,
-                        failed=failed,
+                requests = tuple(
+                    req
+                    for req in requests
+                    if self._keys.get((req.key.client_id, req.key.rid)) == req.key
+                )
+                results = self._engine.generate_batch(
+                    [(req.key, req.round_id, req.count) for req in requests]
+                )
+                for req, (candidates, failed) in zip(requests, results, strict=True):
+                    self._events.put(
+                        CandidateMessage(
+                            req.key, req.round_id, candidates, complete=True, failed=failed
+                        )
                     )
-                )
             elif isinstance(message, OutcomeMessage):
                 identity = (message.key.client_id, message.key.rid)
                 if self._keys.get(identity) != message.key:
@@ -127,6 +130,15 @@ class SerialDraftTransport:
             else:
                 raise TypeError(f"Unsupported serial Draft command: {type(message).__name__}")
         except Exception:
+            if isinstance(message, GenerateBatchRequest):
+                detail = get_exception_traceback()
+                for req in message.requests:
+                    self._events.put(
+                        ErrorMessage(
+                            "GenerateBatchRequest", detail, key=req.key, round_id=req.round_id
+                        )
+                    )
+                return
             self._events.put(
                 ErrorMessage(
                     operation=type(message).__name__,

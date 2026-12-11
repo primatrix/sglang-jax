@@ -25,11 +25,32 @@ def _tpu_bounds(device_count: int) -> str:
     return f"1,{device_count},1"
 
 
+def _cores_per_chip() -> int:
+    accelerator = os.environ.get("TPU_ACCELERATOR_TYPE", "").lower()
+    return 2 if accelerator.startswith(("tpu7x", "v7x")) else 1
+
+
+def _chip_indexes(indexes: Sequence[int]) -> list[int]:
+    cores = _cores_per_chip()
+    return sorted({index // cores for index in indexes})
+
+
+def _local_indexes(indexes: Sequence[int]) -> list[int]:
+    cores = _cores_per_chip()
+    chips = _chip_indexes(indexes)
+    return [chips.index(index // cores) * cores + index % cores for index in indexes]
+
+
 def _tpu_environment(indexes: Sequence[int]) -> dict[str, str]:
+    # TPU_VISIBLE_CHIPS filters physical chips, whereas CLI device indexes
+    # refer to JAX cores. Ironwood exposes two independently visible cores
+    # per chip; treating core IDs as chip IDs exposes extra Target devices
+    # and leaves the upper-half Draft partition empty.
+    chips = _chip_indexes(indexes)
     return {
         "TPU_PROCESS_BOUNDS": "1,1,1",
-        "TPU_CHIPS_PER_PROCESS_BOUNDS": _tpu_bounds(len(indexes)),
-        "TPU_VISIBLE_CHIPS": ",".join(map(str, indexes)),
+        "TPU_CHIPS_PER_PROCESS_BOUNDS": _tpu_bounds(len(chips)),
+        "TPU_VISIBLE_CHIPS": ",".join(map(str, chips)),
     }
 
 
@@ -50,12 +71,16 @@ def isolate_target_devices(args: ServerArgs) -> ServerArgs:
         raise ValueError("STANDALONE requires Target device indexes")
     physical = list(args.device_indexes)
     args.standalone_target_device_indexes = physical
+    if args.speculative_standalone_mode == "ssd" and set(_chip_indexes(physical)) & set(
+        _chip_indexes(args.speculative_draft_device_indexes or [])
+    ):
+        raise ValueError("SSD Target and Draft processes must use disjoint physical TPU chips")
     if args.speculative_standalone_mode == "serial":
         draft_physical = list(args.speculative_draft_device_indexes or physical)
         args.standalone_draft_device_indexes = draft_physical
-        args.speculative_draft_device_indexes = list(range(len(draft_physical)))
+        args.speculative_draft_device_indexes = _local_indexes(draft_physical)
     os.environ.update(_tpu_environment(physical))
-    args.device_indexes = list(range(len(physical)))
+    args.device_indexes = _local_indexes(physical)
     return args
 
 
@@ -68,5 +93,5 @@ def isolate_draft_devices(args: ServerArgs) -> ServerArgs:
         raise ValueError("STANDALONE requires Draft device indexes")
     physical = list(args.speculative_draft_device_indexes)
     os.environ.update(_tpu_environment(physical))
-    args.speculative_draft_device_indexes = list(range(len(physical)))
+    args.speculative_draft_device_indexes = _local_indexes(physical)
     return args

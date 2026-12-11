@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from sgl_jax.srt.speculative.standalone_devices import isolate_draft_devices
 from sgl_jax.srt.speculative.standalone_protocol import (
+    BranchCandidateMessage,
     CandidateMessage,
     DiscardRequest,
     ErrorMessage,
@@ -59,6 +60,12 @@ def run_standalone_draft_process(
                 )
             )
 
+    def publish_branch(key, round_id, outcome_tokens, candidates):
+        if keys.get((key.client_id, key.rid)) == key:
+            events.put(
+                BranchCandidateMessage(key, round_id, tuple(outcome_tokens), tuple(candidates))
+            )
+
     engine = None
     try:
         args = isolate_draft_devices(args)
@@ -77,6 +84,7 @@ def run_standalone_draft_process(
             target_architectures,
             target_vocab_size,
             publish=publish,
+            publish_branch=publish_branch,
         )
         events.put(ReadyMessage(engine.mode, os.getpid()))
 

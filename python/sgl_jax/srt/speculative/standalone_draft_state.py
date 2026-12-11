@@ -48,6 +48,7 @@ class DraftNode:
     processed: list[int] = field(default_factory=list)
     predictions: dict[int, tuple[int, ...]] = field(default_factory=dict)
     failed: bool = False
+    external_candidates: bool = False
 
 
 @dataclass
@@ -71,7 +72,10 @@ class DraftRequest:
         created = 0
         prefix = self.active.stream.committed
         existing = {key[0] for key in self.branches}
+        own_candidates = tuple(self.active.stream.candidates)
         for accepted in range(len(self.window) + 1):
+            if own_candidates[:accepted] != self.window[:accepted]:
+                break
             if accepted in existing:
                 continue
             ranked = self.active.predictions.get(len(prefix) + accepted, ())
@@ -98,9 +102,21 @@ class DraftRequest:
             self.active = branch
             status = "branch_ready_hits" if branch.stream.ahead else "branch_pending_hits"
         else:
+            old = self.active
+            remaining = list(old.stream.candidates)
+            remaining = [] if remaining[: len(tokens)] != tokens else remaining[len(tokens) :]
             self.active = DraftNode(
-                DraftStream(prefix, self.active.stream.capacity), source=self.active
+                DraftStream(prefix, old.stream.capacity, deque(remaining)),
+                source=old,
+                external_candidates=bool(remaining) and old.external_candidates,
             )
+            if remaining:
+                self.active.predictions = {
+                    position: ranked
+                    for position, ranked in old.predictions.items()
+                    if len(prefix) <= position <= len(prefix) + len(remaining)
+                }
+                status = "continuation_hits"
         self.branches.clear()
         self.window = None
         self.pending_outcome = None
@@ -108,6 +124,33 @@ class DraftRequest:
 
     def nodes(self) -> list[DraftNode]:
         return [self.active, *self.branches.values()]
+
+    def rebase_inflight(self, node: DraftNode) -> bool:
+        """Retain a completed ancestor's suffix only after exact prefix validation."""
+        ancestor = self.active.source
+        while ancestor is not None and ancestor is not node:
+            ancestor = ancestor.source
+        if ancestor is None or node.external_candidates or node.failed:
+            return False
+        prefix = node.stream.committed
+        current = self.active.stream
+        if current.committed[: len(prefix)] != prefix:
+            return False
+        confirmed = current.committed[len(prefix) :]
+        candidates = list(node.stream.candidates)
+        if candidates[: len(confirmed)] != confirmed:
+            return False
+        remaining = candidates[len(confirmed) :]
+        if len(remaining) <= current.ahead:
+            return False
+        current.candidates = deque(remaining)
+        self.active.external_candidates = False
+        self.active.predictions = {
+            position: ranked
+            for position, ranked in node.predictions.items()
+            if len(current.committed) <= position <= len(current.committed) + len(remaining)
+        }
+        return True
 
 
 def verify_greedy(candidates: Sequence[int], predictions: Sequence[int]) -> tuple[list[int], int]:

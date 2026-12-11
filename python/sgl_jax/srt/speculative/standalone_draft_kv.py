@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -17,10 +17,12 @@ class DraftKV:
         self,
         pool: Any,
         allocator: BaseTokenToKVPoolAllocator,
+        copy_pages: Callable[[int, int], None] | None = None,
     ) -> None:
         self.pool = pool
         self.allocator = allocator
         self.references: Counter[int] = Counter()
+        self.copy_pages = copy_pages
 
     def initialize(self, node: DraftNode) -> bool:
         if node.req_pool_idx is not None:
@@ -31,7 +33,7 @@ class DraftKV:
         while source is not None and (source.failed or source.req_pool_idx is None):
             source = source.source
         if source is not None:
-            prefix = node.stream.committed
+            prefix = node.stream.committed + list(node.stream.candidates)
             common = 0
             # Recompute the last input to recover its logits. Shared complete
             # pages are read-only; a partial tail is replayed into private KV.
@@ -45,6 +47,16 @@ class DraftKV:
             self.pool.write((node.req_pool_idx, slice(0, keep)), slots)
             self.references.update(int(slot) // size for slot in slots[::size])
             node.processed = source.processed[:keep]
+            # Complete pages remain shared and read-only. Copy the partial page
+            # on device instead of replaying up to page_size - 1 model inputs.
+            if self.copy_pages is not None and common > keep:
+                tail = self.reserve([node], [common - keep])
+                if tail is None:
+                    self.free(node)
+                    return False
+                source_page = int(self.pool.req_to_token[source.req_pool_idx, keep]) // size
+                self.copy_pages(source_page, int(tail[0]) // size)
+                node.processed = source.processed[:common]
         node.source = None
         return True
 
