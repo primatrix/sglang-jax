@@ -735,8 +735,7 @@ class _DraftEngine:
                 if self.stopping:
                     if prepared is not None:
                         prepared.cancel(self.draft_kv)
-                    for node in owned:
-                        self.draft_kv.free(node)
+                    self.draft_kv.free_many(owned)
                     return
                 for state in self.requests.values():
                     active = state.active
@@ -749,8 +748,7 @@ class _DraftEngine:
                     prepared.cancel(self.draft_kv)
                     prepared = None
                     self.stats["draft_prepared_discarded"] += 1
-                for node in owned - live:
-                    self.draft_kv.free(node)
+                self.draft_kv.free_many(owned - live)
                 owned.intersection_update(live)
                 selected: list[DraftSelection] = []
                 inputs: list[list[int]] = []

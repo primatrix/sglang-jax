@@ -1139,3 +1139,35 @@ def test_producer_publishes_branch_before_target_outcome(monkeypatch):
     finally:
         worker.close()
     assert not worker.draft_kv.references
+
+
+@pytest.mark.parametrize("page_size", [1, 4, 128])
+@pytest.mark.parametrize("outer_group", [False, True])
+def test_batch_reclaim_preserves_live_sibling_pages_and_allocator_capacity(page_size, outer_group):
+    _, allocator, _ = memory(page_size)
+    pool = ReqToTokenPool(32, 512)
+    kv = DraftKV(pool, allocator, copy_pages=lambda *_: None)
+    prefix = list(range(page_size + 2))
+    source = DraftNode(DraftStream(prefix, 4))
+    assert kv.initialize(source)
+    assert kv.allocate([source], [prefix]) is not None
+    siblings = [DraftNode(DraftStream([*prefix, token], 4), source=source) for token in (91, 92)]
+    for node in siblings:
+        assert kv.initialize(node)
+    kept = pool.req_to_token[siblings[1].req_pool_idx, : len(siblings[1].processed)].copy()
+    if outer_group:
+        allocator.free_group_begin()
+    kv.free_many([source, siblings[0]])
+    if outer_group:
+        assert not allocator.is_not_in_free_group
+        allocator.free_group_end()
+    np.testing.assert_array_equal(
+        pool.req_to_token[siblings[1].req_pool_idx, : len(siblings[1].processed)], kept
+    )
+    assert all(count == 1 for count in kv.references.values())
+    assert allocator.available_size() == 512 - len(kv.references) * page_size
+    kv.free_many([siblings[1]])
+    assert not kv.references
+    assert allocator.available_size() == 512
+    assert pool.available_size() == 32
+    assert allocator.is_not_in_free_group

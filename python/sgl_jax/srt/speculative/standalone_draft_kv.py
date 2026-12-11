@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from functools import partial
 from typing import Any
 
@@ -168,3 +168,23 @@ class DraftKV:
         slots[:] = 0
         self.pool.free(node)
         node.processed.clear()
+
+    @partial(jax.profiler.annotate_function, name="standalone/draft/kv/release_batch")
+    def free_many(self, nodes: Collection[DraftNode]) -> None:
+        """Release dead branches with one allocator merge instead of one per row.
+
+        Reference counts still change per node, so live siblings keep shared
+        pages. Only the allocator's de-duplication/free-list updates are batched.
+        No allocation may occur until the enclosing free group has ended.
+        """
+        if not nodes:
+            return
+        owns_group = self.allocator.is_not_in_free_group
+        if owns_group:
+            self.allocator.free_group_begin()
+        try:
+            for node in nodes:
+                self.free(node)
+        finally:
+            if owns_group:
+                self.allocator.free_group_end()

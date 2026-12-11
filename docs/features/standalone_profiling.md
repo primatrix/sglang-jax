@@ -33,6 +33,7 @@ results. Neither scope inserts a synchronization just for profiling.
 | `standalone/ssd/draft/wait_for_work` | Intentional producer sleep when no row can advance |
 | `standalone/ssd/draft/prepare_batch` | Reserve slots, copy private KV tails and build the model batch |
 | `standalone/draft/kv/*` | Prefix inheritance, slot reservation, rollback and page release |
+| `standalone/draft/kv/release_batch` | Reclaim dead branches with one allocator free-list merge; nested `release_pages` retains per-node reference counting |
 | `standalone/ssd/draft/copy_kv` | Host dispatch of batched private tail-page copies |
 | `standalone/ssd/kv/copy_private_pages` | Device-side KV copies |
 | `standalone/ssd/draft/{submit,collect}` | Dispatch the chain and receive its predictions |
