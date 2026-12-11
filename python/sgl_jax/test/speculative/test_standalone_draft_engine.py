@@ -1084,26 +1084,6 @@ def test_device_page_copy_with_explicit_tp_sharding():
     np.testing.assert_array_equal(copied, expected)
 
 
-def test_step_handoff_precompile_covers_buckets_and_releases_all_kv(monkeypatch):
-    worker = bare_worker()
-    calls = []
-
-    def predict(draft, batch, previous=None):
-        calls.append((batch.real_bs, previous is not None))
-        np.testing.assert_array_equal(
-            batch.seq_lens, np.full(batch.real_bs, 1 + (previous is not None))
-        )
-        if previous is not None:
-            assert previous.shape == (batch.real_bs, 2)
-        return np.zeros((batch.real_bs, 2), np.int32), 0
-
-    monkeypatch.setattr(module, "_predict_step_async", predict)
-    worker._precompile_step_handoff()
-    assert calls == [(bs, handoff) for bs in (1, 4, 16) for handoff in (False, True)]
-    assert not worker.draft_kv.references
-    assert worker.draft_allocator.available_size() == 512
-
-
 def test_target_promotes_eager_branch_without_draft_round_trip():
     worker, _ = bare_verifier()
     state = worker.requests["r"]
@@ -1349,3 +1329,177 @@ def test_mixed_batch_drops_completed_branch_before_main_bonus_step(monkeypatch):
         worker.close()
     assert not worker.draft_kv.references
     assert worker.draft_allocator.available_size() == 512
+
+
+def draft_bucket_worker(max_rows):
+    from sgl_jax.srt.model_executor.compilation_manager import CompilationManager
+
+    worker = bare_worker()
+    pool = ReqToTokenPool(80, 4096)
+    allocator = PagedTokenToKVPoolAllocator(65536, 128, None, debug_mode=True)
+    manager = CompilationManager(
+        server_args=SimpleNamespace(
+            precompile_bs_paddings=[1, 2, 4, 8, 16, 32, 64],
+            precompile_token_paddings=[128, 256, 512, 1024, 2048],
+            moe_backend="epmoe",
+            enable_static_lora=False,
+        ),
+        max_padded_batch_size=80,
+        max_padded_num_tokens=2048,
+        dp_size=1,
+        tp_size=4,
+        page_size=128,
+        max_req_len=4096,
+        vocab_size=151936,
+    )
+    worker.draft.compilation_manager = manager
+    worker.draft.max_padded_batch_size = 80
+    worker.draft.max_running_requests = 80
+    worker.draft.get_precompile_paddings = lambda: (
+        manager.token_buckets,
+        manager.bs_buckets,
+        manager.cache_loc_buckets,
+    )
+    worker.draft.get_memory_pool = lambda: (pool, allocator)
+    worker.draft_pool, worker.draft_allocator = pool, allocator
+    worker.draft_kv = DraftKV(pool, allocator)
+    worker.prefill_chunk = 256
+    worker.use_split_steps = True
+    module._limit_draft_execution_batch(worker.draft, max_rows)
+    return worker
+
+
+@pytest.mark.parametrize("max_rows", [32, 48, 80, 96])
+def test_draft_execution_limit_preserves_ancestor_pool_capacity(max_rows):
+    worker = draft_bucket_worker(max_rows)
+    tokens, buckets, caches = worker.draft.get_precompile_paddings()
+    assert buckets[-1] == min(max_rows, 80)
+    assert all(size <= max_rows for size in buckets)
+    assert caches == [size * 4096 for size in buckets]
+    assert tokens == [128, 256, 512, 1024, 2048]
+    assert worker.draft.max_running_requests == 80
+    # The execution cap must not prevent retired ancestors from keeping rows.
+    owners = [DraftNode(DraftStream([], 4)) for _ in range(80)]
+    for owner in owners:
+        assert worker.draft_kv.initialize(owner)
+    assert worker.draft_pool.available_size() == 0
+    worker.draft_kv.free_many(owners)
+    assert worker.draft_pool.available_size() == 80
+
+
+def test_reduced_precompile_covers_reachable_decode_and_extend_shapes(monkeypatch, caplog):
+    worker = draft_bucket_worker(48)
+    warmed = set()
+
+    def shape(batch):
+        return (
+            batch.forward_mode,
+            batch.input_ids.shape,
+            batch.seq_lens.shape,
+            batch.cache_loc.shape,
+        )
+
+    def predict(draft, batch, previous=None):
+        assert shape(batch) not in warmed
+        warmed.add(shape(batch))
+        return np.zeros((len(batch.seq_lens), 2), np.int32), 0
+
+    monkeypatch.setattr(module, "_predict_step_async", predict)
+    with caplog.at_level("INFO", logger=module.__name__):
+        worker._precompile_draft()
+    assert len(warmed) == 36
+    assert "variants=36" in caplog.text
+    assert "jit_cache_misses=0" in caplog.text
+    for rows in range(1, 49):
+        for width in {1, 2, min(256, 2048 // rows)}:
+            tokens = [[10] * width for _ in range(rows)]
+            work = module._worker_batch(
+                worker.draft,
+                0,
+                np.arange(rows, dtype=np.int32),
+                np.zeros(rows, np.int32),
+                tokens,
+                np.arange(rows * width, dtype=np.int32),
+                decode=width == 1,
+            )
+            assert shape(work) in warmed, (rows, width)
+    assert worker.draft_pool.available_size() == 80
+    assert worker.draft_allocator.available_size() == 65536
+    assert not worker.draft_kv.references
+
+
+def test_host_seed_and_device_handoff_reuse_the_same_decode_executable(monkeypatch):
+    import jax
+    from jax.sharding import AxisType, Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    from sgl_jax.srt.layers.attention.flashattention_backend import (
+        FlashAttentionMetadata,
+    )
+    from sgl_jax.srt.mem_cache.memory_pool import MemoryPools
+    from sgl_jax.srt.speculative import draft_extend_fused as fused
+
+    mesh = Mesh(
+        np.array(jax.devices()).reshape(1, -1),
+        ("data", "tensor"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),
+    )
+    data = NamedSharding(mesh, P("data"))
+
+    @jax.tree_util.register_pytree_node_class
+    class Backend:
+        page_size = 4
+
+        def __init__(self, metadata=None):
+            self.forward_metadata = metadata
+
+        def get_eagle_base_metadata(self, batch):
+            return FlashAttentionMetadata(
+                page_indices=jax.device_put(batch.cache_loc[::4] // 4, data)
+            )
+
+        def tree_flatten(self):
+            return (self.forward_metadata,), None
+
+        @classmethod
+        def tree_unflatten(cls, aux, children):
+            return cls(children[0])
+
+    def model(batch, pools, metadata):
+        logits = jax.nn.one_hot((batch.input_ids + 1) % 32, 32)
+        logits = jax.sharding.reshard(logits, NamedSharding(mesh, P("data", "tensor")))
+        return SimpleNamespace(next_token_logits=logits), {}, None, None
+
+    monkeypatch.setattr(fused.nnx, "merge", lambda *_: model)
+    worker = bare_worker()
+    worker.draft.mesh = mesh
+    worker.draft.model_runner = SimpleNamespace(
+        mesh=mesh,
+        attn_backend=Backend(),
+        _model_def=None,
+        _model_state_def=jax.tree.structure(None),
+        model_state_leaves=[],
+        memory_pools=MemoryPools(),
+    )
+
+    def batch(start, tokens):
+        return module._worker_batch(
+            worker.draft,
+            0,
+            np.array([0, 1], np.int32),
+            np.full(2, start, np.int32),
+            [[token] for token in tokens],
+            np.array([start, 4 + start], np.int32),
+            decode=True,
+        )
+
+    seed, _ = module._predict_step_async(worker.draft, batch(0, [10, 20]))
+    # Keep the future on device: the second launch is not preceded by device_get.
+    following, misses = module._predict_step_async(worker.draft, batch(1, [0, 0]), seed)
+    assert misses == 0
+    assert worker.draft._ssd_step._cache_size() == 1
+    np.testing.assert_array_equal(np.asarray(following)[:2, 0], [12, 22])
+    repaired, misses = module._predict_step_async(worker.draft, batch(2, [7, 9]))
+    assert misses == 0
+    assert worker.draft._ssd_step._cache_size() == 1
+    np.testing.assert_array_equal(np.asarray(repaired)[:2, 0], [8, 10])

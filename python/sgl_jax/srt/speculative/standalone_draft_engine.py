@@ -202,6 +202,7 @@ def _predict_step_async(worker, batch, previous_ranked=None):
         _build_standalone_draft_step,
         _count_pjit_cpp_cache_miss,
         _make_forward_batch,
+        _prepare_device_array,
         _prepare_logits_metadata,
     )
 
@@ -209,6 +210,14 @@ def _predict_step_async(worker, batch, previous_ranked=None):
     runner.attn_backend.forward_metadata = runner.attn_backend.get_eagle_base_metadata(batch)
     forward = _make_forward_batch(batch, runner)
     metadata = _prepare_logits_metadata(batch, worker.mesh, include_accept_lens=False)
+    if batch.forward_mode.is_decode() and previous_ranked is None:
+        # Match the shape/dtype/sharding of a device-to-device continuation.
+        # Otherwise None vs Array creates two full-model decode executables
+        # per batch bucket despite identical model/attention work.
+        previous_ranked = _prepare_device_array(
+            np.stack([batch.input_ids, np.zeros_like(batch.input_ids)], axis=1),
+            NamedSharding(worker.mesh, P("data", None)),
+        )
     if not hasattr(worker, "_ssd_step"):
         worker._ssd_step = _build_standalone_draft_step(
             lambda logits: _draft_topk(logits, worker.mesh, 2)
@@ -226,6 +235,19 @@ def _predict_step_async(worker, batch, previous_ranked=None):
     runner.memory_pools.replace_all(updates)
     ranked.copy_to_host_async()
     return ranked, count()
+
+
+def _limit_draft_execution_batch(worker, max_rows: int) -> None:
+    """Restrict executable buckets without shrinking request/KV pool ownership.
+
+    Retired ancestors can retain KV while only active/outcome nodes execute.
+    Apply once after worker initialization and before its first compilation.
+    """
+    manager = worker.compilation_manager
+    max_rows = min(max_rows, manager.max_padded_batch_size)
+    worker.max_padded_batch_size = manager.max_padded_batch_size = max_rows
+    manager.bs_buckets = [size for size in manager.bs_buckets if size < max_rows] + [max_rows]
+    manager.cache_loc_buckets = manager._compute_cache_loc_buckets()
 
 
 @partial(jax.jit, donate_argnums=(0,))
@@ -324,8 +346,14 @@ class _DraftEngine:
         draft_args.speculative_algorithm = None
         draft_args.quantization = None
         draft_args.skip_tokenizer_init = True
+        model_started = time.perf_counter()
+        logger.info("STANDALONE Draft initializing model and KV pools")
         with jax.set_mesh(mesh):
             self.draft = ModelWorker(draft_args, mesh)
+        logger.info(
+            "STANDALONE Draft model and KV pools ready in %.2fs",
+            time.perf_counter() - model_started,
+        )
         if (
             self.draft.model_config.hf_config.architectures != ["Qwen3ForCausalLM"]
             or self.draft.model_config.vocab_size != target_vocab_size
@@ -338,14 +366,21 @@ class _DraftEngine:
             self.draft_allocator,
             self._queue_page_copy,
         )
+        if self.mode == "ssd":
+            branch_count = (
+                len(self.branch_accept_lengths)
+                if self.branch_accept_lengths is not None
+                else self.draft_tokens + 1
+            )
+            _limit_draft_execution_batch(
+                self.draft, (args.max_running_requests or 32) * (1 + branch_count)
+            )
         token_buckets, bs_buckets, _ = self.draft.get_precompile_paddings()
         self.draft_batch_limit = bs_buckets[-1]
         self.draft_token_limit = token_buckets[-1]
         self.prefill_chunk = min(256, token_buckets[-1])
         if not args.disable_precompile:
             self._precompile_draft()
-            if self.use_split_steps:
-                self._precompile_step_handoff()
         logger.info(
             "STANDALONE target devices=%s, draft devices=%s",
             sorted(args.device_indexes or []),
@@ -373,6 +408,16 @@ class _DraftEngine:
         """Warm the skip-sampling path before an asynchronous Target can outrun it."""
         token_buckets, bs_buckets, _ = self.draft.get_precompile_paddings()
         top_k = 2 if self.mode == "ssd" else 1
+        started = time.perf_counter()
+        variants = 0
+        cache_misses = 0
+        logger.info(
+            "STANDALONE Draft precompile begins: bs_buckets=%s token_buckets=%s "
+            "single_step=%s; decode covers Host and device token inputs",
+            bs_buckets,
+            token_buckets,
+            self.use_split_steps,
+        )
         for batch_size in bs_buckets:
             shapes = [None] + [
                 count
@@ -380,6 +425,13 @@ class _DraftEngine:
                 if batch_size <= count <= batch_size * self.prefill_chunk
             ]
             for count in shapes:
+                shape_started = time.perf_counter()
+                logger.info(
+                    "STANDALONE Draft warming mode=%s bs=%d tokens=%d",
+                    "decode" if count is None else "extend",
+                    batch_size,
+                    batch_size if count is None else count,
+                )
                 nodes = [DraftNode(DraftStream([], self.capacity)) for _ in range(batch_size)]
                 try:
                     for node in nodes:
@@ -403,47 +455,31 @@ class _DraftEngine:
                         decode=count is None,
                     )
                     if self.use_split_steps:
-                        jax.block_until_ready(_predict_step_async(self.draft, work)[0])
+                        pending, misses = _predict_step_async(self.draft, work)
+                        jax.block_until_ready(pending)
                     else:
-                        _predict(self.draft, work, top_k=top_k)
+                        _, misses = _predict(self.draft, work, top_k=top_k)
                 finally:
                     for node in nodes:
                         self.draft_kv.free(node)
+                variants += 1
+                cache_misses += misses
                 logger.info(
-                    "STANDALONE Draft warmed bs=%d tokens=%s", batch_size, count or batch_size
+                    "STANDALONE Draft warmed mode=%s bs=%d tokens=%d in %.2fs; "
+                    "jit_cache_misses=%d",
+                    "decode" if count is None else "extend",
+                    batch_size,
+                    batch_size if count is None else count,
+                    time.perf_counter() - shape_started,
+                    misses,
                 )
-
-    @partial(jax.profiler.annotate_function, name="standalone/ssd/draft/precompile_step_handoff")
-    def _precompile_step_handoff(self) -> None:
-        """Warm device-to-device continuations for each stable batch bucket."""
-        _, buckets, _ = self.draft.get_precompile_paddings()
-        for batch_size in buckets:
-            nodes = [DraftNode(DraftStream([], self.capacity)) for _ in range(batch_size)]
-            pending = None
-            try:
-                for node in nodes:
-                    if not self.draft_kv.initialize(node):
-                        raise RuntimeError("Insufficient Draft rows for step precompile")
-                for position in range(2):
-                    inputs = [[0] for _ in nodes]
-                    slots = self.draft_kv.allocate(nodes, inputs)
-                    if slots is None:
-                        raise RuntimeError("Insufficient Draft KV for step precompile")
-                    work = _worker_batch(
-                        self.draft,
-                        0,
-                        np.array([node.req_pool_idx for node in nodes], dtype=np.int32),
-                        np.full(batch_size, position, dtype=np.int32),
-                        inputs,
-                        slots,
-                        decode=True,
-                    )
-                    pending, _ = _predict_step_async(self.draft, work, pending)
-            finally:
-                if pending is not None:
-                    jax.block_until_ready(pending)
-                self.draft_kv.free_many(nodes)
-            logger.info("SSD single-step handoff warmed bs=%d", batch_size)
+        logger.info(
+            "STANDALONE Draft precompile complete: variants=%d elapsed=%.2fs "
+            "jit_cache_misses=%d",
+            variants,
+            time.perf_counter() - started,
+            cache_misses,
+        )
 
     @partial(jax.profiler.annotate_function, name="standalone/draft/open_request")
     def open(self, request_key: RequestKey, prefix: Sequence[int]) -> None:

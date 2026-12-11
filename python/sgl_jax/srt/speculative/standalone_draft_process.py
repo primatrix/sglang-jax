@@ -73,6 +73,10 @@ def run_standalone_draft_process(
         args = isolate_draft_devices(args)
         import jax
 
+        from sgl_jax.srt.utils.common_utils import configure_logger
+
+        configure_logger(args, prefix=" Draft")
+
         # Import after TPU visibility is process-local and before PJRT starts.
         from sgl_jax.srt.speculative.standalone_draft_engine import (
             SerialDraftEngine,

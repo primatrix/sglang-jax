@@ -97,3 +97,24 @@ skip Target verification or force n-gram tokens when a neural continuation is re
 Compare `accepted_draft_length_*` and `verified_requests` counters with Draft
 rows, neural candidate fraction, throughput and the profile's padded batch
 shapes. A lower branch count need not produce a lower compiled batch bucket.
+
+## Draft startup compilation
+
+SSD limits its executable batch buckets to the configured request limit times
+`1 + selected outcome count`. The request/KV pool retains its larger capacity
+for ancestors and work that is still draining. With 16 requests and outcomes
+`2 3`, the execution buckets are `1 2 4 8 16 32 48`, replacing `64 80` at the top.
+Token buckets and prefix chunking are preserved.
+
+Host-seeded decode and device-to-device continuation supply the same ranked-ID
+array shape, dtype and sharding to the single-step executable. One decode
+precompile per batch bucket therefore covers both inputs; no separate handoff
+precompile is needed. For token buckets `128 256 512 1024 2048`, this reduces
+the split-step startup from 50 entry/shape combinations to 36 with outcomes
+`2 3`, or to 42 with all outcomes. These are shape counts, not measured startup
+seconds or exact XLA compilation counts. Startup precompilation remains enabled.
+
+Draft subprocess logs carry a `Draft` prefix. They report model/KV initialization,
+the execution buckets, each precompile shape's start and duration, and the total
+duration and JIT cache misses. A JIT dispatch cache miss can reuse a persistent
+compiled executable, so it does not by itself prove a fresh XLA compilation.
