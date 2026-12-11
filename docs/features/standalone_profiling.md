@@ -37,12 +37,17 @@ results. Neither scope inserts a synchronization just for profiling.
 | `standalone/ssd/draft/copy_kv` | Host dispatch of batched private tail-page copies |
 | `standalone/ssd/kv/copy_private_pages` | Device-side KV copies |
 | `standalone/ssd/draft/submit_step` | Prepare and dispatch one forward; the next step can consume its device token future |
+| `standalone/ssd/draft/reuse_decode_metadata` | Reuse device page/row mapping and the preceding step's device-generated lengths, positions and slots; no metadata upload |
+| `standalone/ssd/draft/rebuild_metadata` | Build/upload metadata on entry, after prefix extend, at a page boundary or after changing the cohort |
 | `standalone/ssd/draft/prepare_next` | Reserve the next step's slots and prepare metadata while the current step runs |
+| `standalone/ssd/draft/compact_cohort` | Prepare and dispatch a small device gather for surviving rows without draining the current forward |
+| `standalone/ssd/draft/compact_tokens` | Device token-row gather; its source/destination shapes do not affect the model executable |
 | `standalone/ssd/draft/collect_step` | Receive one step's predictions after submitting at most one continuation |
 | `standalone/ssd/draft/accept_predictions` | Validate request generation/prefix and retain useful in-flight results |
 | `standalone/ssd/draft/{publish_candidates,enqueue_candidates,enqueue_branch}` | Publish this round and predicted future branches |
 | `standalone/ssd/draft/step/{extend_prefix,decode_token}` | One independently dispatched model forward, with shared EAGLE3 attention metadata construction |
 | `standalone/ssd/draft/step/device_token_handoff` | Consume the preceding JIT's ranked token directly on device |
+| `standalone/ssd/draft/step/advance_decode_metadata` | Compute the next decode's lengths, positions and slots in the existing model JIT |
 
 Within the serial recurrent device scope, `extend_prefix` ingests the
 confirmed/repaired prefix; `decode_step_1`, `decode_step_2`, etc. remain unrolled
@@ -61,12 +66,29 @@ also removes the active path's bonus-only forward.
 SSD queues at most one continuation before collecting and publishing the
 current step. Token and KV futures preserve device dependencies without a Host
 token round trip. Each boundary checks the latest Target outcome. Already
-submitted work drains before KV can be reclaimed. If any row retires or reaches
-its candidate limit, the pipeline drains and the scheduler compacts the next
-batch; completed branches do not run an extra masked forward alongside the
-active path. This boundary can still have a host dispatch gap and must be
-measured on TPU. `draft_step_handoffs` counts launches that consume device token
-futures; `draft_forward_us` sums per-step host-observed latency and can overlap.
+submitted work drains before KV can be reclaimed. If some rows retire or reach
+their candidate limit, a small device gather selects the surviving token futures
+and the smaller batch is submitted before collecting the current step. Completed
+branches do not run an extra masked forward alongside the active path. When no
+row can continue, or prepared work becomes stale, the pipeline drains and returns
+to the scheduler. Lookahead remains bounded to one forward.
+
+Stable decode batches reuse their page table, row mapping and logits metadata.
+The current model JIT also returns the next lengths, positions and KV slots.
+Within private partial pages, Host reservation only records the already-owned
+slot; it bypasses the general page allocator. Crossing a page, changing rows or
+switching from prefix extend to decode rebuilds metadata. No global cache spans
+unrelated requests or relies on recycled request row IDs. Single-token recurrent
+attention uses RPA's DECODE range (`[N,N,N]` cumulative endpoints), including the
+shared serial/EAGLE3 metadata helper.
+
+`draft_step_handoffs` counts device-token continuations;
+`draft_cohort_compactions` counts launches with fewer live rows;
+`draft_host_metadata_reuses` counts prepared batches sharing the Host mapping;
+`draft_device_metadata_reuses` counts submissions reusing device metadata.
+Prepared Host reuse can be discarded before submission. `draft_forward_us`
+sums per-step host-observed latency and can overlap. These changes still need
+TPU profile measurements; local tests do not establish the remaining gap size.
 
 ## Capture and compare
 
@@ -113,6 +135,12 @@ precompile is needed. For token buckets `128 256 512 1024 2048`, this reduces
 the split-step startup from 50 entry/shape combinations to 36 with outcomes
 `2 3`, or to 42 with all outcomes. These are shape counts, not measured startup
 seconds or exact XLA compilation counts. Startup precompilation remains enabled.
+
+Compaction warms small ranked-token gathers separately for reachable shrinking
+bucket pairs (including unchanged padded buckets). Seven batch buckets need 28
+tiny gather shapes; these contain no model or KV computation and do not increase
+the 36 model entry/shape combinations above. Their precompile time is logged
+separately. Metadata reuse adds no second model executable for steady decode.
 
 Draft subprocess logs carry a `Draft` prefix. They report model/KV initialization,
 the execution buckets, each precompile shape's start and duration, and the total

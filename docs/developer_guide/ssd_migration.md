@@ -167,3 +167,28 @@ Target 已提交 KV 长度、被拒绝 token 的页表清理，以及结束后�
 DraftRequest 来注入候选，没有执行生产 Draft 分支 commit/切换。因此只能证明该配置
 下的生产 Target verify/回滚和串行持久 KV 功能，不能据此宣称完整 standalone serving
 或公平性能基线已经完成。未运行 TPU。
+
+### 拆分 Draft step 的 CPU AOT 检查
+
+CPU smoke 现在也将生产 `_build_standalone_draft_step` 交给 `AotDispatcher`，
+验证模型与 top-2 融合后的实际 executable；单纯设置 AOT 环境变量不会自动让这个独立
+JIT 走模型 runner 的 dispatcher。此适配仅在 smoke 内安装，不改变服务端 dispatch 策略。
+
+新路径曾直接调用 FA 专用的 `get_eagle_base_metadata`，导致 CPU native attention
+报错。现在 native 使用自己的 metadata 接口和 `ForwardBatch`，FA 保留设备端 metadata
+构建；稳定 decode 在两种 backend 下都可复用 device 输入。
+
+本次 Target TP4 / Draft TP2 验证通过：
+
+- BS=1/2/4/8/16 的 extend/decode，共 10 个 split-step AOT executable；输出与普通
+  模型前向的 top-2 一致，重复执行一致。
+- 两个请求分别生成 3/4 个候选，顺序经过页内 metadata 复用、page_size=4 的跨页和
+  batch 2→1 压缩。与独立前缀重算参考一致，KV/请求池恢复，未新增完整模型 executable。
+- 五种 BS 的 FA decode metadata 单独 AOT 编译并执行，确认有效行走 `[N,N,N]`，
+  padded rows、query/KV offsets 和页表正确。此项不执行 TPU RPA kernel。
+- 原有九轮持久 KV 验证及 serial / spawn SSD transport 生命周期继续通过。
+
+输出保存 12 个 Target、14 个普通 Draft、10 个 split-step、5 个 selection、
+5 个 decode metadata 和 1 个 compaction HLO，共 47 个文件；`report.json` 记录各项检查。
+模型仍为单层、256 词表、dummy 权重，输出一致性不能替代真实权重的精度验证，
+这些 CPU 结果也不代表 TPU 编译、bubble 或吞吐表现。

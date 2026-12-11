@@ -10,7 +10,10 @@ from typing import Any
 import jax
 import numpy as np
 
-from sgl_jax.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sgl_jax.srt.mem_cache.allocator import (
+    BaseTokenToKVPoolAllocator,
+    PagedTokenToKVPoolAllocator,
+)
 from sgl_jax.srt.speculative.standalone_draft_state import DraftNode
 
 
@@ -85,6 +88,17 @@ class DraftKV:
         widths = np.asarray(widths, dtype=np.int32)
         size = self.allocator.page_size
         count = int(widths.sum())
+        if (
+            isinstance(self.allocator, PagedTokenToKVPoolAllocator)
+            and np.all(widths == 1)
+            and np.all(starts % size != 0)
+        ):
+            # These slots already belong to private partial pages. No page
+            # allocation or reference-count changes are needed for this step.
+            rows = np.asarray([node.req_pool_idx for node in nodes], dtype=np.int32)
+            slots = self.pool.req_to_token[rows, starts - 1] + 1
+            self.pool.write((rows, starts), slots)
+            return slots
         if size == 1:
             slots = self.allocator.alloc(count)
         else:

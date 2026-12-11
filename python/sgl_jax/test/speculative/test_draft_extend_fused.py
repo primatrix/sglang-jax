@@ -9,6 +9,7 @@ from jax.sharding import PartitionSpec as P
 from sgl_jax.srt.layers.attention.flashattention_backend import FlashAttentionMetadata
 from sgl_jax.srt.speculative.draft_extend_fused import (
     _make_draft_extend_metadata,
+    _make_eagle3_decode_metadata,
     _make_target_verify_metadata,
     _per_dp_cumsum_device,
 )
@@ -22,6 +23,53 @@ def _explicit_mesh(dp_size):
         ("data", "tensor"),
         axis_types=(AxisType.Explicit, AxisType.Explicit),
     )
+
+
+@pytest.mark.parametrize("dp_size", [1, 2, 8])
+@pytest.mark.parametrize("use_jit", [False, True])
+def test_decode_routes_only_valid_rows_to_decode_and_repacks_each_dp_rank(dp_size, use_jit):
+    from sgl_jax.srt.kernels.ragged_paged_attention.ragged_paged_attention_v3 import (
+        RpaCase,
+    )
+
+    mesh = _explicit_mesh(dp_size)
+    sharding = NamedSharding(mesh, P("data"))
+    lengths, allocated, pages, expected_pages, counts = [], [], [], [], []
+    for rank in range(dp_size):
+        active = rank % 2 == 0
+        lengths.extend([7, 4, 0, 0] if active else [0] * 4)
+        allocated.extend([12, 8, 0, 0] if active else [0] * 4)
+        base = 10 + rank * 10
+        pages.extend([base, base + 1, base + 2, base + 3, base + 4, 0, 0, 0])
+        expected_pages.extend([base, base + 1, base + 3, 0, 0, 0, 0, 0] if active else [0] * 8)
+        counts.append(2 if active else 0)
+    build = partial(_make_eagle3_decode_metadata, page_size=4, dp_size=dp_size)
+    if use_jit:
+        build = jax.jit(build)
+    with jax.set_mesh(mesh):
+        old = FlashAttentionMetadata(
+            page_indices=jax.device_put(np.array(pages, np.int32), sharding),
+            swa_page_indices=jax.device_put(np.array(pages, np.int32) + 100, sharding),
+        )
+        result = build(
+            old,
+            jax.device_put(np.array(lengths, np.int32), sharding),
+            jax.device_put(np.array(allocated, np.int32), sharding),
+        )
+    np.testing.assert_array_equal(result.page_indices, expected_pages)
+    np.testing.assert_array_equal(
+        result.swa_page_indices, [p + 100 if p else 0 for p in expected_pages]
+    )
+    np.testing.assert_array_equal(result.cu_q_lens, list(range(5)) * dp_size)
+    np.testing.assert_array_equal(
+        result.cu_kv_lens, sum(([0, 8, 12, 12, 12] if n else [0] * 5 for n in counts), [])
+    )
+    for endpoints, count in zip(np.asarray(result.distribution).reshape(dp_size, 3), counts):
+        assert RpaCase.DECODE.get_range(endpoints) == (0, count)
+        assert RpaCase.PREFILL.get_range(endpoints) == (count, count)
+        assert RpaCase.MIXED.get_range(endpoints) == (count, count)
+    for value in jax.tree.leaves(result):
+        assert value.sharding == sharding
 
 
 @pytest.mark.parametrize("use_jit", [False, True])
@@ -413,6 +461,7 @@ def test_split_draft_jits_handoff_tokens_and_kv_across_page_boundary(monkeypatch
         batch = SimpleNamespace(
             input_ids=jnp.full(2 * width, 7, jnp.int32),
             seq_lens=seq_lens,
+            out_cache_loc=jnp.array([10 * 4 + seq_lens[0] - 1, -1], jnp.int32),
             positions=jnp.concatenate(
                 [seq_lens[:1] - width + jnp.arange(width), jnp.zeros(width, jnp.int32)]
             ),
@@ -435,12 +484,17 @@ def test_split_draft_jits_handoff_tokens_and_kv_across_page_boundary(monkeypatch
         previous = None
         for depth in range(4):
             seq_len = 6 + prefix_width + depth
-            previous, (kv, positions, metadata) = step(
+            previous, (kv, positions, metadata), next_decode = step(
                 jnp.array([seq_len, 0], jnp.int32), previous, kv
             )
             assert int(previous[0, 0]) == 8 + depth
             assert int(positions[0]) == (6 if depth == 0 else seq_len - 1)
             np.testing.assert_array_equal(metadata.seq_lens, [seq_len, 0])
+            if depth or prefix_width == 1:
+                np.testing.assert_array_equal(metadata.distribution, [1, 1, 1])
+                np.testing.assert_array_equal(next_decode[0], [seq_len + 1, 0])
+                np.testing.assert_array_equal(next_decode[1], [seq_len, 0])
+                np.testing.assert_array_equal(next_decode[2], [40 + seq_len, -1])
             pages = (seq_len + 3) // 4
             np.testing.assert_array_equal(metadata.page_indices[:pages], [10, 11, 12, 13][:pages])
         np.testing.assert_array_equal(

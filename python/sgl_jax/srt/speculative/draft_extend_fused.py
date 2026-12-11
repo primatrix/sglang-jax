@@ -889,10 +889,9 @@ def _make_eagle3_decode_metadata(
 
     valid_rows = _reshape_per_dp_rows(valid, dp_size)
     local_num_seqs = jnp.sum(valid_rows.astype(jnp.int32), axis=1)
-    distribution = jnp.stack(
-        [jnp.zeros_like(local_num_seqs), jnp.zeros_like(local_num_seqs), local_num_seqs],
-        axis=1,
-    ).reshape((dp_size * 3,))
+    # RPA uses cumulative endpoints, not counts: all valid rows have q_len=1.
+    # [0, 0, N] routes these rows through the general MIXED kernel.
+    distribution = jnp.stack([local_num_seqs] * 3, axis=1).reshape((dp_size * 3,))
 
     data_sharding = jax.typeof(seq_lens).sharding
     if isinstance(data_sharding, NamedSharding) and not data_sharding.mesh.empty:
@@ -960,27 +959,41 @@ def _build_standalone_draft_step(candidate_ranker):
                 )
         decode = forward_batch.forward_mode.is_decode()
         with jax.named_scope("decode_token" if decode else "extend_prefix"):
-            if decode:
-                backend.forward_metadata = _make_eagle3_decode_metadata(
-                    backend.forward_metadata,
-                    forward_batch.seq_lens,
-                    forward_batch.seq_lens,
-                    page_size=backend.page_size,
-                    dp_size=1,
-                )
-            else:
-                backend.forward_metadata = _make_draft_extend_metadata(
-                    backend.forward_metadata,
-                    forward_batch.seq_lens,
-                    forward_batch.seq_lens,
-                    query_lens=forward_batch.extend_seq_lens,
-                    page_size=backend.page_size,
-                    dp_size=1,
-                )
+            # Native attention (CPU) consumes ForwardBatch directly. FA carries
+            # page metadata in its pytree and rebuilds dynamic offsets here.
+            if getattr(backend, "forward_metadata", None) is not None:
+                if decode:
+                    backend.forward_metadata = _make_eagle3_decode_metadata(
+                        backend.forward_metadata,
+                        forward_batch.seq_lens,
+                        forward_batch.seq_lens,
+                        page_size=backend.page_size,
+                        dp_size=1,
+                    )
+                else:
+                    backend.forward_metadata = _make_draft_extend_metadata(
+                        backend.forward_metadata,
+                        forward_batch.seq_lens,
+                        forward_batch.seq_lens,
+                        query_lens=forward_batch.extend_seq_lens,
+                        page_size=backend.page_size,
+                        dp_size=1,
+                    )
             output, updates, _, _ = model(forward_batch, memory_pools, logits_metadata)
             with jax.named_scope("select_candidates"):
                 ranked = candidate_ranker(output.next_token_logits)
-        return ranked, updates
+        next_decode = None
+        if decode:
+            with jax.named_scope("advance_decode_metadata"):
+                valid = forward_batch.seq_lens > 0
+                # Reused only while every row stays inside its current page.
+                # Crossing a page or changing rows refreshes the Host mapping.
+                next_decode = (
+                    jnp.where(valid, forward_batch.seq_lens + 1, 0),
+                    forward_batch.seq_lens,
+                    jnp.where(valid, forward_batch.out_cache_loc + 1, -1),
+                )
+        return ranked, updates, next_decode
 
     return standalone_draft_step
 

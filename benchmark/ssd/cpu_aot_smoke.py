@@ -14,6 +14,7 @@ import os
 import tempfile
 import threading
 from collections import Counter
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,19 +26,212 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast, Qwen3Config
 
+from sgl_jax.srt.layers.attention.flashattention_backend import FlashAttentionMetadata
 from sgl_jax.srt.managers.tp_worker import ModelWorker
+from sgl_jax.srt.model_executor.aot_dispatch import AotDispatcher
 from sgl_jax.srt.server_args import ServerArgs
+from sgl_jax.srt.speculative.draft_extend_fused import (
+    _build_standalone_draft_step,
+    _make_eagle3_decode_metadata,
+)
 from sgl_jax.srt.speculative.standalone_draft_engine import (
     SSDDraftEngine,
     _allocate,
     _draft_topk,
+    _gather_draft_ranked,
     _predict,
+    _predict_step_async,
     _trim,
     _worker_batch,
+)
+from sgl_jax.srt.speculative.standalone_draft_kv import DraftKV
+from sgl_jax.srt.speculative.standalone_draft_state import (
+    DraftNode,
+    DraftRequest,
+    DraftStream,
 )
 from sgl_jax.srt.speculative.standalone_protocol import RequestKey
 from sgl_jax.srt.speculative.standalone_worker import StandaloneWorker, _TargetRequest
 from sgl_jax.srt.utils.mesh_utils import create_device_mesh
+
+
+class CpuAotDraftStep:
+    """Run the production split-step JIT through real CPU AOT executables."""
+
+    def __init__(self, worker):
+        runner = worker.model_runner
+        leaves = tuple(runner.model_state_leaves)
+        self.dispatcher = AotDispatcher(
+            _build_standalone_draft_step(partial(_draft_topk, mesh=worker.mesh, count=2)),
+            stable_call_args=(runner._model_def, runner._model_state_def, leaves),
+            stable_flat_args=(runner._model_def, leaves),
+            name="cpu-aot-ssd-step",
+        )
+
+    def __call__(self, model_def, model_state_def, model_leaves, *dynamic):
+        return self.dispatcher(*dynamic)
+
+
+def compile_split_shapes(worker):
+    """Compare the new model+ranking boundary against ordinary model forwards."""
+    pool, allocator = worker.get_memory_pool()
+    cases = []
+    before = pool.available_size(), allocator.available_size()
+    for bs in (1, 2, 4, 8, 16):
+        for decode in (False, True):
+            width = 1 if decode else 4
+            reqs = [SimpleNamespace(req_pool_idx=None) for _ in range(bs)]
+            rows = np.asarray(pool.alloc(reqs), np.int32)
+            slots = _allocate(pool, allocator, rows, np.zeros(bs, np.int32), np.full(bs, width))
+            assert slots is not None
+            try:
+                work = _worker_batch(
+                    worker,
+                    0,
+                    rows,
+                    np.zeros(bs, np.int32),
+                    [[10, 11, 12, 13][:width] for _ in reqs],
+                    slots,
+                    decode=decode,
+                )
+                reference, _ = _predict(worker, work, top_k=2)
+                first, _ = _predict_step_async(worker, work)
+                second, _ = _predict_step_async(worker, work)
+                np.testing.assert_array_equal(np.asarray(first)[:bs], reference[:bs])
+                np.testing.assert_array_equal(np.asarray(second), np.asarray(first))
+                cases.append(
+                    dict(
+                        bs=bs,
+                        mode="decode" if decode else "extend",
+                        reference_match=True,
+                        repeat_match=True,
+                    )
+                )
+            finally:
+                for req in reqs:
+                    _trim(pool, allocator, req.req_pool_idx, 0, width)
+                    pool.free(req)
+    assert before == (pool.available_size(), allocator.available_size())
+    return cases
+
+
+def decode_metadata_aot(worker, directory):
+    """Compile FA metadata on CPU; this does not execute the TPU RPA kernel."""
+    sharding = NamedSharding(worker.mesh, P("data"))
+    cases = []
+    for bs in (1, 2, 4, 8, 16):
+        real_bs = max(1, bs - 1)
+        lengths = np.zeros(bs, np.int32)
+        lengths[:real_bs] = 5
+        pages = np.zeros(bs * 4, np.int32)
+        pages[: 2 * real_bs] = np.arange(10, 10 + 2 * real_bs)
+        metadata = FlashAttentionMetadata(page_indices=jax.device_put(pages, sharding))
+        seq = jax.device_put(lengths, sharding)
+        with jax.set_mesh(worker.mesh):
+            executable = (
+                jax.jit(partial(_make_eagle3_decode_metadata, page_size=4, dp_size=1))
+                .lower(metadata, seq, seq)
+                .compile()
+            )
+            result = executable(metadata, seq, seq)
+        np.testing.assert_array_equal(result.distribution, [real_bs] * 3)
+        np.testing.assert_array_equal(result.seq_lens, lengths)
+        np.testing.assert_array_equal(result.page_indices, pages)
+        np.testing.assert_array_equal(result.cu_q_lens, np.arange(bs + 1))
+        expected_kv = np.concatenate([[0], np.cumsum(np.where(lengths > 0, 8, 0))])
+        np.testing.assert_array_equal(result.cu_kv_lens, expected_kv)
+        filename = f"decode-metadata-bs{bs}.hlo.txt"
+        (directory / filename).write_text(executable.as_text())
+        cases.append(dict(bs=bs, real_bs=real_bs, distribution=[real_bs] * 3, hlo=filename))
+    return cases
+
+
+def split_pipeline_aot(external, directory):
+    """Real model/KV: reuse metadata, cross a page, then compact 2 rows to 1."""
+    # The original producer has shut down. Reuse its weights with an isolated
+    # Host state machine, so no background thread can race this deterministic case.
+    assert external.stopping and not external.draft_kv.references
+    engine = copy.copy(external)
+    engine.stopping, engine.producer = False, None
+    engine.stats, engine.requests, engine.pending_page_copies = Counter(), {}, []
+    engine.draft_kv = DraftKV(engine.draft_pool, engine.draft_allocator, engine._queue_page_copy)
+    states = [
+        DraftRequest(DraftNode(DraftStream(prefix, 4))) for prefix in ([10, 11, 12], [20, 21, 22])
+    ]
+    states[0].branch_accept_lengths = (2,)  # three predictions; other row needs four
+    engine.requests = dict(enumerate(states))
+    nodes = [s.active for s in states]
+    pool, allocator = engine.draft.get_memory_pool()
+    before = pool.available_size(), allocator.available_size()
+    compiled_before = len(engine.draft._ssd_step.dispatcher._cache)
+    reuse_before = getattr(engine.draft, "_ssd_metadata_reuses", 0)
+    try:
+        for node in nodes:
+            assert engine.draft_kv.initialize(node)
+        rows = np.array([n.req_pool_idx for n in nodes], np.int32)
+        prefixes = [n.stream.committed[:2] for n in nodes]
+        slots = engine.draft_kv.allocate(nodes, prefixes)
+        prefix_work = _worker_batch(engine.draft, 0, rows, np.zeros(2, np.int32), prefixes, slots)
+        _predict(engine.draft, prefix_work, top_k=2)
+        inputs = [[n.stream.committed[-1]] for n in nodes]
+        slots = engine.draft_kv.allocate(nodes, inputs)
+        work = _worker_batch(
+            engine.draft, 0, rows, np.full(2, 2, np.int32), inputs, slots, decode=True
+        )
+        engine._run_split_steps(
+            [(key, state, state.active, 3, 3) for key, state in engine.requests.items()], work
+        )
+        results = []
+        for node, count in zip(nodes, (3, 4)):
+            actual = list(node.stream.candidates)
+            assert len(actual) == count
+            expected = []
+            for _ in range(count):
+                req = SimpleNamespace(req_pool_idx=None)
+                reference_rows = np.array(pool.alloc([req]), np.int32)
+                tokens = node.stream.committed + expected
+                try:
+                    reference_slots = _allocate(
+                        pool, allocator, reference_rows, np.array([0]), np.array([len(tokens)])
+                    )
+                    reference = _worker_batch(
+                        engine.draft, 0, reference_rows, np.array([0]), [tokens], reference_slots
+                    )
+                    ids, _ = _predict(engine.draft, reference, top_k=2)
+                    expected.append(int(ids[0, 0]))
+                finally:
+                    _trim(pool, allocator, req.req_pool_idx, 0, len(tokens))
+                    pool.free(req)
+            assert actual == expected, (actual, expected)
+            assert node.processed == node.stream.committed + expected[:-1]
+            results.append(
+                dict(prefix=node.stream.committed, candidates=actual, reference_match=True)
+            )
+        assert engine.stats["draft_cohort_compactions"] == 1
+        assert engine.stats["draft_step_handoffs"] == 3
+        reuses = engine.draft._ssd_metadata_reuses - reuse_before
+        assert reuses == 1  # seq=3->4 reuses, 4->5 crosses, 5->6 compacts
+        assert len(engine.draft._ssd_step.dispatcher._cache) == compiled_before
+        ranked = jax.device_put(
+            np.array([[10, 11], [20, 21]], np.int32),
+            NamedSharding(engine.draft.mesh, P("data", None)),
+        )
+        indices = np.array([1], np.int32)
+        gather = _gather_draft_ranked.lower(ranked, indices).compile()
+        np.testing.assert_array_equal(gather(ranked, indices), [[20, 21]])
+        (directory / "draft-compaction-2-to-1.hlo.txt").write_text(gather.as_text())
+    finally:
+        engine.draft_kv.free_many(nodes)
+    assert before == (pool.available_size(), allocator.available_size())
+    assert not engine.draft_kv.references
+    return dict(
+        cases=results,
+        stats=dict(engine.stats),
+        device_metadata_reuses=reuses,
+        pools_restored=True,
+        additional_model_executables=0,
+        crossed_page=True,
+    )
 
 
 def compile_shapes(worker, top_k):
@@ -85,8 +279,8 @@ def compile_shapes(worker, top_k):
     return cases
 
 
-def dump_executables(worker, directory, role):
-    entries = worker.model_runner._run_model_dispatcher._cache.values()
+def dump_dispatcher(dispatcher, directory, role):
+    entries = dispatcher._cache.values()
     count = 0
     for entry in entries:
         assert isinstance(entry, tuple), "AOT silently fell back to checked JIT"
@@ -96,6 +290,10 @@ def dump_executables(worker, directory, role):
             count += 1
     assert count
     return count
+
+
+def dump_executables(worker, directory, role):
+    return dump_dispatcher(worker.model_runner._run_model_dispatcher, directory, role)
 
 
 def selection_aot(worker, directory):
@@ -413,9 +611,13 @@ def run(directory):
             target.model_config.hf_config.architectures,
             target.model_config.vocab_size,
         )
+        # The producer is idle until open(); install before submitting any request.
+        external.draft._ssd_step = CpuAotDraftStep(external.draft)
         try:
             target_cases = compile_shapes(target, 1)
             draft_cases = compile_shapes(external.draft, 2)
+            split_cases = compile_split_shapes(external.draft)
+            metadata_cases = decode_metadata_aot(external.draft, directory)
             # CPU-only ablation: do not change the serving bucket policy yet.
             manager = external.draft.compilation_manager
             original_buckets = manager.token_buckets
@@ -508,7 +710,9 @@ def run(directory):
         _trim(pool, allocator, req.req_pool_idx, 0, int(info.seq_lens[0]))
         pool.free(req)
         assert not external.draft_kv.references
-        assert external.stats["draft_prepared_reused"] > 0
+        assert external.stats["draft_step_handoffs"] > 0
+        assert ssd_stats["draft_device_metadata_reuses"] > 0
+        split_pipeline = split_pipeline_aot(external, directory)
 
         # Reuse the loaded dual-mesh worker for one synchronous standalone round.
         external.mode = "serial"
@@ -578,6 +782,9 @@ def run(directory):
             config=config.to_dict(),
             target_cases=target_cases,
             draft_cases=draft_cases,
+            split_step_cases=split_cases,
+            decode_metadata_cases=metadata_cases,
+            split_pipeline=split_pipeline,
             draft_small_bucket_cases=small_bucket_cases,
             selection_cases=selection_cases,
             standalone_reference=standalone_reference,
@@ -587,6 +794,9 @@ def run(directory):
             stats=ssd_stats,
             target_aot_executables=dump_executables(target, directory, "target"),
             draft_aot_executables=dump_executables(external.draft, directory, "draft"),
+            split_step_aot_executables=dump_dispatcher(
+                external.draft._ssd_step.dispatcher, directory, "draft-step"
+            ),
             limitation="Reduced Qwen3 dummy weights and native attention; TPU kernels unverified.",
         )
         (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")

@@ -1249,13 +1249,13 @@ def test_split_step_failure_drains_and_recovers_kv(monkeypatch, failure):
 
     prepare = worker._prepare_next_decode
 
-    def prepare_next(selected):
+    def prepare_next(selected, previous_work=None):
         if failure == "prepare":
             raise RuntimeError("injected next-step preparation failure")
         if failure == "stop":
             with worker.condition:
                 worker.stopping = True
-        return prepare(selected)
+        return prepare(selected, previous_work)
 
     def publish(*args):
         if args[-1]:
@@ -1299,9 +1299,13 @@ def test_mixed_batch_drops_completed_branch_before_main_bonus_step(monkeypatch):
     state.branches[0, 99] = branch
     monkeypatch.setattr(state, "prepare_branches", lambda capacity: 0)
     batches = []
+    collected = []
 
     def predict(draft, batch, previous=None):
         batches.append(tuple(batch.req_pool_indices[: batch.real_bs]))
+        if len(batches) == 4:
+            assert previous is not None, "the surviving row must continue on its device future"
+            assert len(collected) == 2, "launch the compacted batch before collecting step 3"
         if previous is None:
             ends = (
                 np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
@@ -1314,6 +1318,12 @@ def test_mixed_batch_drops_completed_branch_before_main_bonus_step(monkeypatch):
         return np.stack([tokens, tokens + 100], axis=1), 0
 
     monkeypatch.setattr(module, "_predict_step_async", predict)
+
+    def collect(result):
+        collected.append(result)
+        return result
+
+    monkeypatch.setattr(module.jax, "device_get", collect)
     worker.producer = threading.Thread(target=worker._produce)
     worker.producer.start()
     try:
@@ -1325,8 +1335,61 @@ def test_mixed_batch_drops_completed_branch_before_main_bonus_step(monkeypatch):
             assert batches == [(active_row, branch_row)] * 3 + [(active_row,)]
             assert list(state.active.stream.candidates) == [11, 12, 13, 14]
             assert list(branch.stream.candidates) == [100, 101, 102]
+            assert worker.stats["draft_cohort_compactions"] == 1
     finally:
         worker.close()
+    assert not worker.draft_kv.references
+    assert worker.draft_allocator.available_size() == 512
+
+
+@pytest.mark.parametrize("fail_compacted_submit", [False, True])
+def test_retiring_first_row_keeps_other_request_in_flight(monkeypatch, fail_compacted_submit):
+    worker = bare_worker()
+    state_a = worker.requests["r"]
+    state_b = DraftRequest(DraftNode(DraftStream([20], 4)))
+    worker.requests["s"] = state_b
+    nodes = [state_a.active, state_b.active]
+    for node in nodes:
+        assert worker.draft_kv.initialize(node)
+    slots = worker.draft_kv.allocate(nodes, [[10], [20]])
+    rows = np.array([n.req_pool_idx for n in nodes], np.int32)
+    batch = module._worker_batch(
+        worker.draft, 0, rows, np.zeros(2, np.int32), [[10], [20]], slots, decode=True
+    )
+    batches, collected = [], []
+
+    def predict(draft, work, previous=None):
+        if len(batches) == 2:
+            assert work.real_bs == 1
+            assert len(collected) == 1, "remaining row should launch before draining step 2"
+            if fail_compacted_submit:
+                raise RuntimeError("compacted submission failed")
+        batches.append(tuple(work.req_pool_indices[: work.real_bs]))
+        tokens = work.input_ids if previous is None else np.asarray(previous)[:, 0]
+        return np.stack([tokens + 1, tokens + 101], axis=1), 0
+
+    def collect(result):
+        collected.append(result)
+        if len(collected) == 1:
+            worker.commit("r", 0, [99], 0, 99)
+        return result
+
+    monkeypatch.setattr(module, "_predict_step_async", predict)
+    monkeypatch.setattr(module.jax, "device_get", collect)
+    selected = [(key, state, state.active, 1, 1) for key, state in worker.requests.items()]
+    if fail_compacted_submit:
+        with pytest.raises(RuntimeError, match="compacted submission failed"):
+            worker._run_split_steps(selected, batch)
+        assert len(collected) == 2
+        assert len(nodes[1].processed) == 2
+        assert worker.draft_pool.req_to_token[nodes[1].req_pool_idx, 2] == 0
+    else:
+        worker._run_split_steps(selected, batch)
+        assert batches == [tuple(rows)] * 2 + [(rows[1],)] * 2
+        assert list(state_b.active.stream.candidates) == [21, 22, 23, 24]
+        assert state_b.active.processed == [20, 21, 22, 23]
+        assert len(nodes[0].processed) == 2
+    worker.draft_kv.free_many(nodes)
     assert not worker.draft_kv.references
     assert worker.draft_allocator.available_size() == 512
 
@@ -1405,6 +1468,7 @@ def test_reduced_precompile_covers_reachable_decode_and_extend_shapes(monkeypatc
         return np.zeros((len(batch.seq_lens), 2), np.int32), 0
 
     monkeypatch.setattr(module, "_predict_step_async", predict)
+    monkeypatch.setattr(module, "_precompile_draft_compaction", lambda _: 28)
     with caplog.at_level("INFO", logger=module.__name__):
         worker._precompile_draft()
     assert len(warmed) == 36
@@ -1428,7 +1492,7 @@ def test_reduced_precompile_covers_reachable_decode_and_extend_shapes(monkeypatc
     assert not worker.draft_kv.references
 
 
-def test_host_seed_and_device_handoff_reuse_the_same_decode_executable(monkeypatch):
+def device_step_worker(monkeypatch):
     import jax
     from jax.sharding import AxisType, Mesh, NamedSharding
     from jax.sharding import PartitionSpec as P
@@ -1481,6 +1545,11 @@ def test_host_seed_and_device_handoff_reuse_the_same_decode_executable(monkeypat
         model_state_leaves=[],
         memory_pools=MemoryPools(),
     )
+    return worker
+
+
+def test_host_seed_and_device_handoff_reuse_the_same_decode_executable(monkeypatch):
+    worker = device_step_worker(monkeypatch)
 
     def batch(start, tokens):
         return module._worker_batch(
@@ -1503,3 +1572,111 @@ def test_host_seed_and_device_handoff_reuse_the_same_decode_executable(monkeypat
     assert misses == 0
     assert worker.draft._ssd_step._cache_size() == 1
     np.testing.assert_array_equal(np.asarray(repaired)[:2, 0], [8, 10])
+
+
+@pytest.mark.parametrize("prefix_length", [1, 3, 4])
+def test_stable_decode_has_no_metadata_upload_and_refreshes_crossed_pages(
+    monkeypatch, prefix_length
+):
+    import jax
+
+    worker = device_step_worker(monkeypatch)
+    states = [
+        DraftRequest(DraftNode(DraftStream([token] * prefix_length, 4))) for token in (10, 20)
+    ]
+    worker.requests = dict(enumerate(states))
+    nodes = [s.active for s in states]
+    for node in nodes:
+        assert worker.draft_kv.initialize(node)
+    if prefix_length > 1:
+        worker.draft_kv.allocate(nodes, [n.stream.committed[:-1] for n in nodes])
+    slots = worker.draft_kv.allocate(nodes, [[n.stream.committed[-1]] for n in nodes])
+    work = module._worker_batch(
+        worker.draft,
+        0,
+        np.array([n.req_pool_idx for n in nodes], np.int32),
+        np.full(2, prefix_length - 1, np.int32),
+        [[10], [20]],
+        slots,
+        decode=True,
+    )
+    # Prevent a newly allocated page from being adjacent to either live tail.
+    spacer = DraftNode(DraftStream([99], 4))
+    assert worker.draft_kv.initialize(spacer)
+    worker.draft_kv.allocate([spacer], [[99]])
+    selected = [
+        (key, state, state.active, prefix_length, prefix_length)
+        for key, state in worker.requests.items()
+    ]
+    pending, _ = module._predict_step_async(worker.draft, work)
+    reuses = 0
+    for depth in range(2):
+        previous_context = worker.draft._ssd_step_context
+        following = worker._prepare_next_decode(selected, work)
+        assert following is not None
+        reuse = (prefix_length + depth) % 4 != 0
+        if reuse:
+            assert following.work.cache_loc is work.cache_loc
+            # Includes explicit device_put: a future-to-future step must upload
+            # neither tokens nor metadata, even with padded rows in this bucket.
+            with jax.transfer_guard_host_to_device("disallow_explicit"):
+                next_pending, misses = module._predict_step_async(
+                    worker.draft, following.work, pending
+                )
+            reuses += 1
+        else:
+            assert following.work.cache_loc is not work.cache_loc
+            next_pending, misses = module._predict_step_async(worker.draft, following.work, pending)
+        assert misses == 0
+        assert worker.draft._ssd_step._cache_size() == 1
+        context = worker.draft._ssd_step_context
+        pages = context.forward.attn_backend.forward_metadata.page_indices
+        if reuse:
+            assert pages is previous_context.forward.attn_backend.forward_metadata.page_indices
+        starts = following.starts
+        np.testing.assert_array_equal(context.forward.seq_lens, [*list(starts + 1), 0, 0])
+        np.testing.assert_array_equal(context.forward.positions, [*list(starts), 0, 0])
+        actual_slots = worker.draft_pool.req_to_token[[n.req_pool_idx for n in nodes], starts]
+        np.testing.assert_array_equal(context.forward.out_cache_loc, [*list(actual_slots), -1, -1])
+        for node, token in zip(nodes, np.asarray(pending)[:, 0]):
+            node.processed.append(int(token))
+        worker._accept_step(selected, np.asarray(pending), 0, 0)
+        work, selected, pending = following.work, following.selected, next_pending
+    np.testing.assert_array_equal(np.asarray(pending)[:2, 0], [13, 23])
+    assert worker.draft._ssd_metadata_reuses == reuses
+    worker.draft_kv.free_many([*nodes, spacer])
+    assert not worker.draft_kv.references
+    assert worker.draft_allocator.available_size() == 512
+
+
+def test_compact_device_tokens_preserves_sharding_padding_and_warmed_shapes(monkeypatch):
+    import jax
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    from sgl_jax.srt.speculative.draft_extend_fused import _count_pjit_cpp_cache_miss
+
+    worker = device_step_worker(monkeypatch)
+    # 1,4,16 source/destination combinations, including same-bucket shrinkage.
+    assert module._precompile_draft_compaction(worker.draft) == 6
+    sharding = NamedSharding(worker.draft.mesh, P("data", None))
+    ranked = jax.device_put(np.arange(32, dtype=np.int32).reshape(16, 2), sharding)
+    with _count_pjit_cpp_cache_miss() as misses:
+        result = module._gather_draft_ranked(ranked, np.array([12, 3, -1, -1], np.int32))
+    assert misses() == 0
+    np.testing.assert_array_equal(result, [[24, 25], [6, 7], [0, 0], [0, 0]])
+    assert result.sharding == sharding
+    batch = module._worker_batch(
+        worker.draft,
+        0,
+        np.array([0, 1], np.int32),
+        np.zeros(2, np.int32),
+        [[10], [20]],
+        np.array([4, 8], np.int32),
+        decode=True,
+    )
+    module._predict_step_async(worker.draft, batch)
+    prediction, model_misses = module._predict_step_async(worker.draft, batch, result)
+    assert model_misses == 0
+    assert worker.draft._ssd_step._cache_size() == 1
+    np.testing.assert_array_equal(np.asarray(prediction)[:2, 0], [25, 7])
