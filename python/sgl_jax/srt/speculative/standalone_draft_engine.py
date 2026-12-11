@@ -104,6 +104,12 @@ def _worker_batch(
         logits_indices = None
     else:
         num_tokens, _ = pad_to_bucket(count, verify_buckets or token_buckets)
+        if verify_buckets is None:
+            # Draft extend has one row shape per token bucket, independent of
+            # the live cohort. Usually this is the maximum execution batch;
+            # tiny token buckets use a smaller bucket to avoid padding logits
+            # and page metadata all the way to that maximum.
+            batch_size, bucket = pad_to_bucket(min(num_tokens, bs_buckets[-1]), bs_buckets)
         logits_indices = (
             np.arange(num_tokens, dtype=np.int32)
             if verify_buckets
@@ -480,61 +486,60 @@ class _DraftEngine:
             token_buckets,
             self.use_split_steps,
         )
-        for batch_size in bs_buckets:
-            shapes = [None] + [
-                count
-                for count in token_buckets
-                if batch_size <= count <= batch_size * self.prefill_chunk
-            ]
-            for count in shapes:
-                shape_started = time.perf_counter()
-                logger.info(
-                    "STANDALONE Draft warming mode=%s bs=%d tokens=%d",
-                    "decode" if count is None else "extend",
-                    batch_size,
-                    batch_size if count is None else count,
+        max_extend_tokens, _ = pad_to_bucket(
+            min(token_buckets[-1], bs_buckets[-1] * self.prefill_chunk), token_buckets
+        )
+        shapes = [(batch_size, None) for batch_size in bs_buckets] + [
+            (min(count, bs_buckets[-1]), count)
+            for count in token_buckets
+            if count <= max_extend_tokens
+        ]
+        for batch_size, count in shapes:
+            shape_started = time.perf_counter()
+            logger.info(
+                "STANDALONE Draft warming mode=%s bs=%d tokens=%d",
+                "decode" if count is None else "extend",
+                batch_size,
+                batch_size if count is None else count,
+            )
+            nodes = [DraftNode(DraftStream([], self.capacity)) for _ in range(batch_size)]
+            try:
+                for node in nodes:
+                    if not self.draft_kv.initialize(node):
+                        raise RuntimeError("Insufficient Draft rows for precompile")
+                total = batch_size if count is None else count
+                widths = [total // batch_size + (i < total % batch_size) for i in range(batch_size)]
+                inputs = [[0] * width for width in widths]
+                slots = self.draft_kv.allocate(nodes, inputs)
+                if slots is None:
+                    raise RuntimeError("Insufficient Draft KV for precompile")
+                work = _worker_batch(
+                    self.draft,
+                    0,
+                    np.array([node.req_pool_idx for node in nodes], dtype=np.int32),
+                    np.zeros(batch_size, dtype=np.int32),
+                    inputs,
+                    slots,
+                    decode=count is None,
                 )
-                nodes = [DraftNode(DraftStream([], self.capacity)) for _ in range(batch_size)]
-                try:
-                    for node in nodes:
-                        if not self.draft_kv.initialize(node):
-                            raise RuntimeError("Insufficient Draft rows for precompile")
-                    total = batch_size if count is None else count
-                    widths = [
-                        total // batch_size + (i < total % batch_size) for i in range(batch_size)
-                    ]
-                    inputs = [[0] * width for width in widths]
-                    slots = self.draft_kv.allocate(nodes, inputs)
-                    if slots is None:
-                        raise RuntimeError("Insufficient Draft KV for precompile")
-                    work = _worker_batch(
-                        self.draft,
-                        0,
-                        np.array([node.req_pool_idx for node in nodes], dtype=np.int32),
-                        np.zeros(batch_size, dtype=np.int32),
-                        inputs,
-                        slots,
-                        decode=count is None,
-                    )
-                    if self.use_split_steps:
-                        pending, misses = _predict_step_async(self.draft, work)
-                        jax.block_until_ready(pending)
-                    else:
-                        _, misses = _predict(self.draft, work, top_k=top_k)
-                finally:
-                    for node in nodes:
-                        self.draft_kv.free(node)
-                variants += 1
-                cache_misses += misses
-                logger.info(
-                    "STANDALONE Draft warmed mode=%s bs=%d tokens=%d in %.2fs; "
-                    "jit_cache_misses=%d",
-                    "decode" if count is None else "extend",
-                    batch_size,
-                    batch_size if count is None else count,
-                    time.perf_counter() - shape_started,
-                    misses,
-                )
+                if self.use_split_steps:
+                    pending, misses = _predict_step_async(self.draft, work)
+                    jax.block_until_ready(pending)
+                else:
+                    _, misses = _predict(self.draft, work, top_k=top_k)
+            finally:
+                for node in nodes:
+                    self.draft_kv.free(node)
+            variants += 1
+            cache_misses += misses
+            logger.info(
+                "STANDALONE Draft warmed mode=%s bs=%d tokens=%d in %.2fs; " "jit_cache_misses=%d",
+                "decode" if count is None else "extend",
+                batch_size,
+                batch_size if count is None else count,
+                time.perf_counter() - shape_started,
+                misses,
+            )
         logger.info(
             "STANDALONE Draft model precompile complete: variants=%d elapsed=%.2fs "
             "jit_cache_misses=%d",
@@ -874,9 +879,13 @@ class _DraftEngine:
                             # KV futures from the prior call enforce device order.
                             next_started = time.perf_counter()
                             handoff = pending
-                            if len(following.selected) != len(selected):
+                            compacted = len(following.selected) != len(selected)
+                            resized = len(work.seq_lens) != len(following.work.seq_lens)
+                            if compacted or resized:
                                 with jax.profiler.TraceAnnotation(
                                     "standalone/ssd/draft/compact_cohort"
+                                    if compacted
+                                    else "standalone/ssd/draft/resize_token_handoff"
                                 ):
                                     rows = _pad(
                                         following.source_indices,
@@ -884,7 +893,13 @@ class _DraftEngine:
                                         -1,
                                     )
                                     handoff = _gather_draft_ranked(pending, rows)
-                                self.stats["draft_cohort_compactions"] += 1
+                                self.stats[
+                                    (
+                                        "draft_cohort_compactions"
+                                        if compacted
+                                        else "draft_handoff_repaddings"
+                                    )
+                                ] += 1
                             next_pending, next_misses = _predict_step_async(
                                 self.draft, following.work, handoff
                             )

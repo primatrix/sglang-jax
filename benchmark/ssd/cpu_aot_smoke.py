@@ -73,44 +73,79 @@ class CpuAotDraftStep:
 
 
 def compile_split_shapes(worker):
-    """Compare the new model+ranking boundary against ordinary model forwards."""
+    """Compare padded steps and KV against ordinary forwards with compact rows."""
     pool, allocator = worker.get_memory_pool()
     cases = []
+    seen_shapes = set()
     before = pool.available_size(), allocator.available_size()
-    for bs in (1, 2, 4, 8, 16):
-        for decode in (False, True):
-            width = 1 if decode else 4
-            reqs = [SimpleNamespace(req_pool_idx=None) for _ in range(bs)]
-            rows = np.asarray(pool.alloc(reqs), np.int32)
-            slots = _allocate(pool, allocator, rows, np.zeros(bs, np.int32), np.full(bs, width))
-            assert slots is not None
-            try:
-                work = _worker_batch(
-                    worker,
-                    0,
-                    rows,
-                    np.zeros(bs, np.int32),
-                    [[10, 11, 12, 13][:width] for _ in reqs],
-                    slots,
-                    decode=decode,
+    shapes = [
+        (bs, 1 if decode else 4, decode) for bs in (1, 2, 4, 8, 16) for decode in (False, True)
+    ] + [(1, 8, False), (3, 2, False)]
+    for bs, width, decode in shapes:
+        reqs = [SimpleNamespace(req_pool_idx=None) for _ in range(bs)]
+        rows = np.asarray(pool.alloc(reqs), np.int32)
+        slots = _allocate(pool, allocator, rows, np.zeros(bs, np.int32), np.full(bs, width))
+        assert slots is not None
+        try:
+            work = _worker_batch(
+                worker,
+                0,
+                rows,
+                np.zeros(bs, np.int32),
+                [list(range(10 + i, 10 + i + width)) for i in range(bs)],
+                slots,
+                decode=decode,
+            )
+            compact = copy.copy(work)
+            _, row_buckets, cache_buckets = worker.get_precompile_paddings()
+            bucket = next(i for i, size in enumerate(row_buckets) if size >= bs)
+            compact_bs = row_buckets[bucket]
+            for name in (
+                "seq_lens",
+                "req_pool_indices",
+                "extend_seq_lens",
+                "extend_prefix_lens",
+                "logits_indices",
+            ):
+                value = getattr(compact, name)
+                if value is not None:
+                    setattr(compact, name, value[:compact_bs])
+            compact.cache_loc = compact.cache_loc[: cache_buckets[bucket]]
+            compact.per_dp_bs_size = compact_bs
+            reference, _ = _predict(worker, compact, top_k=2)
+            reference_kv = [
+                np.array(value) for value in jax.tree.leaves(worker.model_runner.memory_pools)
+            ]
+            shape = (decode, work.input_ids.shape, work.seq_lens.shape)
+            compiled_before = len(worker._ssd_step.dispatcher._cache)
+            first, _ = _predict_step_async(worker, work)
+            second, _ = _predict_step_async(worker, work)
+            np.testing.assert_array_equal(np.asarray(first)[:bs], reference[:bs])
+            np.testing.assert_array_equal(np.asarray(second), np.asarray(first))
+            for actual, expected in zip(
+                jax.tree.leaves(worker.model_runner.memory_pools), reference_kv, strict=True
+            ):
+                np.testing.assert_array_equal(np.asarray(actual), expected)
+            if shape in seen_shapes:
+                assert len(worker._ssd_step.dispatcher._cache) == compiled_before
+            seen_shapes.add(shape)
+            cases.append(
+                dict(
+                    bs=bs,
+                    mode="decode" if decode else "extend",
+                    reference_match=True,
+                    repeat_match=True,
+                    kv_match=True,
+                    token_bucket=len(work.input_ids),
+                    row_bucket=len(work.seq_lens),
+                    additional_executables=len(worker._ssd_step.dispatcher._cache)
+                    - compiled_before,
                 )
-                reference, _ = _predict(worker, work, top_k=2)
-                first, _ = _predict_step_async(worker, work)
-                second, _ = _predict_step_async(worker, work)
-                np.testing.assert_array_equal(np.asarray(first)[:bs], reference[:bs])
-                np.testing.assert_array_equal(np.asarray(second), np.asarray(first))
-                cases.append(
-                    dict(
-                        bs=bs,
-                        mode="decode" if decode else "extend",
-                        reference_match=True,
-                        repeat_match=True,
-                    )
-                )
-            finally:
-                for req in reqs:
-                    _trim(pool, allocator, req.req_pool_idx, 0, width)
-                    pool.free(req)
+            )
+        finally:
+            for req in reqs:
+                _trim(pool, allocator, req.req_pool_idx, 0, width)
+                pool.free(req)
     assert before == (pool.available_size(), allocator.available_size())
     return cases
 
@@ -273,7 +308,7 @@ def compile_shapes(worker, top_k):
                     padded_bs=int(batch.seq_lens.shape[0]),
                     padding_ratio=float(batch.input_ids.shape[0] / (bs * width)),
                     selected_ids_shape=list(first.shape),
-                    selected_ids=first.tolist(),
+                    selected_ids=first[:expected].tolist(),
                 )
             )
     return cases

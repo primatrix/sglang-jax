@@ -1012,6 +1012,14 @@ def test_split_steps_drain_one_queued_step_before_reusing_kv(monkeypatch, outcom
         return result
 
     monkeypatch.setattr(module, "_predict_step_async", predict)
+    monkeypatch.setattr(
+        module,
+        "_gather_draft_ranked",
+        lambda pending, rows: (
+            pending[0],
+            np.where(rows[:, None] >= 0, pending[1][np.maximum(rows, 0)], 0),
+        ),
+    )
     monkeypatch.setattr(module.jax, "device_get", collect)
     worker.producer = threading.Thread(target=worker._produce)
     worker.producer.start()
@@ -1450,8 +1458,11 @@ def test_draft_execution_limit_preserves_ancestor_pool_capacity(max_rows):
     assert worker.draft_pool.available_size() == 80
 
 
-def test_reduced_precompile_covers_reachable_decode_and_extend_shapes(monkeypatch, caplog):
-    worker = draft_bucket_worker(48)
+@pytest.mark.parametrize("max_rows,variants", [(3, 7), (32, 11), (48, 12), (80, 13)])
+def test_reduced_precompile_covers_reachable_decode_and_extend_shapes(
+    monkeypatch, caplog, max_rows, variants
+):
+    worker = draft_bucket_worker(max_rows)
     warmed = set()
 
     def shape(batch):
@@ -1471,10 +1482,10 @@ def test_reduced_precompile_covers_reachable_decode_and_extend_shapes(monkeypatc
     monkeypatch.setattr(module, "_precompile_draft_compaction", lambda _: 28)
     with caplog.at_level("INFO", logger=module.__name__):
         worker._precompile_draft()
-    assert len(warmed) == 36
-    assert "variants=36" in caplog.text
+    assert len(warmed) == variants
+    assert f"variants={variants}" in caplog.text
     assert "jit_cache_misses=0" in caplog.text
-    for rows in range(1, 49):
+    for rows in range(1, max_rows + 1):
         for width in {1, 2, min(256, 2048 // rows)}:
             tokens = [[10] * width for _ in range(rows)]
             work = module._worker_batch(
@@ -1490,6 +1501,26 @@ def test_reduced_precompile_covers_reachable_decode_and_extend_shapes(monkeypatc
     assert worker.draft_pool.available_size() == 80
     assert worker.draft_allocator.available_size() == 65536
     assert not worker.draft_kv.references
+
+
+def test_draft_extend_row_padding_does_not_expand_target_verify():
+    worker = draft_bucket_worker(48).draft
+    args = (
+        worker,
+        0,
+        np.arange(3, dtype=np.int32),
+        np.zeros(3, np.int32),
+        [[10, 11], [20, 21], [30, 31]],
+        np.arange(6, dtype=np.int32),
+    )
+    draft = module._worker_batch(*args)
+    verify = module._worker_batch(*args, verify_buckets=[4, 8, 16])
+    assert draft.seq_lens.shape == (48,)
+    assert verify.seq_lens.shape == (4,)
+    assert verify.input_ids.shape == (8,)
+    np.testing.assert_array_equal(verify.logits_indices, np.arange(8))
+    np.testing.assert_array_equal(verify.seq_lens, [2, 2, 2, 0])
+    np.testing.assert_array_equal(verify.out_cache_loc, [0, 1, 2, 3, 4, 5, -1, -1])
 
 
 def device_step_worker(monkeypatch):
@@ -1530,7 +1561,10 @@ def device_step_worker(monkeypatch):
             return cls(children[0])
 
     def model(batch, pools, metadata):
-        logits = jax.nn.one_hot((batch.input_ids + 1) % 32, 32)
+        tokens = batch.input_ids
+        if metadata.logits_indices is not None:
+            tokens = tokens.at[metadata.logits_indices].get(out_sharding=data)
+        logits = jax.nn.one_hot((tokens + 1) % 32, 32)
         logits = jax.sharding.reshard(logits, NamedSharding(mesh, P("data", "tensor")))
         return SimpleNamespace(next_token_logits=logits), {}, None, None
 
@@ -1546,6 +1580,58 @@ def device_step_worker(monkeypatch):
         memory_pools=MemoryPools(),
     )
     return worker
+
+
+def test_extend_padding_reuses_executable_across_live_cohorts(monkeypatch):
+    worker = device_step_worker(monkeypatch)
+    for inputs in ([[10, 11, 12]], [[10, 11], [20, 21]]):
+        count = sum(map(len, inputs))
+        work = module._worker_batch(
+            worker.draft,
+            0,
+            np.arange(len(inputs), dtype=np.int32),
+            np.zeros(len(inputs), np.int32),
+            inputs,
+            np.arange(count, dtype=np.int32),
+        )
+        assert work.seq_lens.shape == (4,)
+        np.testing.assert_array_equal(work.seq_lens[len(inputs) :], 0)
+        np.testing.assert_array_equal(work.extend_seq_lens[len(inputs) :], 0)
+        np.testing.assert_array_equal(work.out_cache_loc[count:], -1)
+        ranked, _ = module._predict_step_async(worker.draft, work)
+        np.testing.assert_array_equal(
+            np.asarray(ranked)[: len(inputs), 0], [ids[-1] + 1 for ids in inputs]
+        )
+    assert worker.draft._ssd_step._cache_size() == 1
+
+
+def test_extend_to_decode_resizes_future_without_changing_live_cohort(monkeypatch):
+    worker = device_step_worker(monkeypatch)
+    state = worker.requests["r"]
+    node = state.active
+    node.stream.committed = [10, 11, 12]
+    assert worker.draft_kv.initialize(node)
+    slots = worker.draft_kv.allocate([node], [node.stream.committed])
+    rows = np.array([node.req_pool_idx], np.int32)
+    # Warm the ordinary one-row decode. The resized handoff must reuse it.
+    decode = module._worker_batch(
+        worker.draft, 0, rows, np.array([2]), [[12]], slots[-1:], decode=True
+    )
+    module.jax.block_until_ready(module._predict_step_async(worker.draft, decode)[0])
+    work = module._worker_batch(
+        worker.draft, 0, rows, np.array([0]), [node.stream.committed], slots
+    )
+    assert len(work.seq_lens) == 4
+    try:
+        worker._run_split_steps([("r", state, node, 3, 3)], work)
+        assert list(node.stream.candidates) == [13, 14, 15, 16]
+        assert node.processed == [10, 11, 12, 13, 14, 15]
+        assert worker.stats["draft_handoff_repaddings"] == 1
+        assert worker.stats["draft_cohort_compactions"] == 0
+        assert worker.draft._ssd_step._cache_size() == 2  # extend + warmed decode
+    finally:
+        worker.draft_kv.free(node)
+    assert worker.draft_allocator.available_size() == 512
 
 
 def test_host_seed_and_device_handoff_reuse_the_same_decode_executable(monkeypatch):

@@ -84,6 +84,8 @@ shared serial/EAGLE3 metadata helper.
 
 `draft_step_handoffs` counts device-token continuations;
 `draft_cohort_compactions` counts launches with fewer live rows;
+`draft_handoff_repaddings` counts extend-to-decode handoffs that resize the
+ranked-token future without changing the live rows;
 `draft_host_metadata_reuses` counts prepared batches sharing the Host mapping;
 `draft_device_metadata_reuses` counts submissions reusing device metadata.
 Prepared Host reuse can be discarded before submission. `draft_forward_us`
@@ -128,18 +130,34 @@ for ancestors and work that is still draining. With 16 requests and outcomes
 `2 3`, the execution buckets are `1 2 4 8 16 32 48`, replacing `64 80` at the top.
 Token buckets and prefix chunking are preserved.
 
+Draft extend uses one padded row shape per token bucket, independent of the
+number of live requests. The row shape is the batch bucket covering
+`min(token_bucket, maximum_execution_batch)`. With the token buckets
+`128 256 512 1024 2048` and an execution cap of 48, all five extend shapes use
+48 padded rows. Zero-length rows do not allocate KV or publish candidates;
+unused token slots retain the `-1` write sentinel. Tiny token buckets use
+smaller row shapes to limit logits and page-metadata padding. Target verify
+keeps its existing row bucketing.
+
 Host-seeded decode and device-to-device continuation supply the same ranked-ID
 array shape, dtype and sharding to the single-step executable. One decode
 precompile per batch bucket therefore covers both inputs; no separate handoff
-precompile is needed. For token buckets `128 256 512 1024 2048`, this reduces
-the split-step startup from 50 entry/shape combinations to 36 with outcomes
-`2 3`, or to 42 with all outcomes. These are shape counts, not measured startup
-seconds or exact XLA compilation counts. Startup precompilation remains enabled.
+model precompile is needed. Extend-to-decode transitions resize the token
+future with the same small gather used for cohort compaction, even if no live
+row retires. Decode retains its fine-grained batch buckets.
+
+For 16 requests and token buckets `128 256 512 1024 2048`, split-step startup
+now warms 12 model entry/shape combinations with outcomes `2 3` (7 decode +
+5 extend), down from 36. All outcomes need 13 (8 decode + 5 extend), down
+from 42. These are shape counts, not measured startup seconds or exact XLA
+compilation counts. Startup precompilation remains enabled. Larger padded
+extend row shapes can increase logits and metadata work for small cohorts;
+TPU latency and startup-time gains still need measurement.
 
 Compaction warms small ranked-token gathers separately for reachable shrinking
 bucket pairs (including unchanged padded buckets). Seven batch buckets need 28
 tiny gather shapes; these contain no model or KV computation and do not increase
-the 36 model entry/shape combinations above. Their precompile time is logged
+the 12 model entry/shape combinations above. Their precompile time is logged
 separately. Metadata reuse adds no second model executable for steady decode.
 
 Draft subprocess logs carry a `Draft` prefix. They report model/KV initialization,
