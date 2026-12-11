@@ -4,6 +4,7 @@ import dataclasses
 import os
 import threading
 from abc import ABC, abstractmethod
+from functools import partial
 from typing import TYPE_CHECKING
 
 import jax
@@ -116,6 +117,7 @@ class BaseSpecWorker:
     def draft_worker(self) -> BaseDraftWorker:
         return self._draft_worker
 
+    @partial(jax.profiler.annotate_function, name="speculative/host/relay_initialize")
     def init_spec_relay_buffers(self):
         if self.spec_relay_buffers is not None:
             return
@@ -168,6 +170,7 @@ class BaseSpecWorker:
             penalizer_orchestrator=None,
         )
 
+    @partial(jax.profiler.annotate_function, name="speculative/host/decode_overlap")
     def forward_batch_speculative_decode_overlap(self, model_worker_batch: ModelWorkerBatch):
         if not model_worker_batch.forward_mode.is_decode():
             raise NotImplementedError(
@@ -198,6 +201,7 @@ class BaseSpecWorker:
             launch_done.set()
         return result
 
+    @partial(jax.profiler.annotate_function, name="speculative/host/prefill_overlap")
     def forward_batch_speculative_prefill_overlap(self, model_worker_batch: ModelWorkerBatch):
         if not model_worker_batch.forward_mode.is_extend():
             raise NotImplementedError("Spec prefill-overlap entry only supports extend batches.")
@@ -220,6 +224,7 @@ class BaseSpecWorker:
             launch_done.set()
         return result
 
+    @partial(jax.profiler.annotate_function, name="speculative/host/forward")
     def forward_batch_speculative_generation(
         self, model_worker_batch: ModelWorkerBatch, launch_done=None
     ):
@@ -342,6 +347,7 @@ class BaseSpecWorker:
             launch_done.set()
         return batch_output
 
+    @partial(jax.profiler.annotate_function, name="speculative/host/target_prefill")
     def forward_target_extend(
         self,
         model_worker_batch: ModelWorkerBatch,
@@ -366,6 +372,7 @@ class BaseSpecWorker:
             model_worker_batch.seq_lens,
         )
 
+    @partial(jax.profiler.annotate_function, name="speculative/host/target_verify")
     def verify(self, model_worker_batch: ModelWorkerBatch, cur_allocate_lens: jax.Array):
         from sgl_jax.srt.managers.scheduler import GenerationBatchResult
         from sgl_jax.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput

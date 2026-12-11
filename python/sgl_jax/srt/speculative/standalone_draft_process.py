@@ -50,25 +50,29 @@ def run_standalone_draft_process(
     ) -> None:
         identity = (key.client_id, key.rid)
         if keys.get(identity) == key:
-            events.put(
-                CandidateMessage(
-                    key=key,
-                    round_id=round_id,
-                    candidates=tuple(candidates),
-                    complete=complete,
-                    failed=failed,
+            with jax.profiler.TraceAnnotation("standalone/ssd/draft/enqueue_candidates"):
+                events.put(
+                    CandidateMessage(
+                        key=key,
+                        round_id=round_id,
+                        candidates=tuple(candidates),
+                        complete=complete,
+                        failed=failed,
+                    )
                 )
-            )
 
     def publish_branch(key, round_id, outcome_tokens, candidates):
         if keys.get((key.client_id, key.rid)) == key:
-            events.put(
-                BranchCandidateMessage(key, round_id, tuple(outcome_tokens), tuple(candidates))
-            )
+            with jax.profiler.TraceAnnotation("standalone/ssd/draft/enqueue_branch"):
+                events.put(
+                    BranchCandidateMessage(key, round_id, tuple(outcome_tokens), tuple(candidates))
+                )
 
     engine = None
     try:
         args = isolate_draft_devices(args)
+        import jax
+
         # Import after TPU visibility is process-local and before PJRT starts.
         from sgl_jax.srt.speculative.standalone_draft_engine import (
             SerialDraftEngine,
@@ -89,67 +93,71 @@ def run_standalone_draft_process(
         events.put(ReadyMessage(engine.mode, os.getpid()))
 
         while True:
-            command = commands.get()
-            try:
-                if isinstance(command, ShutdownRequest):
-                    break
-                if isinstance(command, OpenRequest):
-                    identity = (command.key.client_id, command.key.rid)
-                    previous = keys.get(identity)
-                    if previous is not None and previous != command.key:
-                        engine.discard(previous)
-                    keys[identity] = command.key
-                    engine.open(command.key, command.prefix)
-                elif isinstance(command, GenerateRequest):
-                    identity = (command.key.client_id, command.key.rid)
-                    if keys.get(identity) != command.key:
-                        continue
-                    candidates, failed = engine.generate(
-                        command.key, command.round_id, command.count
+            with jax.profiler.TraceAnnotation("standalone/ssd/draft/wait_command"):
+                command = commands.get()
+            with jax.profiler.TraceAnnotation(
+                "standalone/ssd/draft/handle_command", command=type(command).__name__
+            ):
+                try:
+                    if isinstance(command, ShutdownRequest):
+                        break
+                    if isinstance(command, OpenRequest):
+                        identity = (command.key.client_id, command.key.rid)
+                        previous = keys.get(identity)
+                        if previous is not None and previous != command.key:
+                            engine.discard(previous)
+                        keys[identity] = command.key
+                        engine.open(command.key, command.prefix)
+                    elif isinstance(command, GenerateRequest):
+                        identity = (command.key.client_id, command.key.rid)
+                        if keys.get(identity) != command.key:
+                            continue
+                        candidates, failed = engine.generate(
+                            command.key, command.round_id, command.count
+                        )
+                        publish(
+                            command.key,
+                            command.round_id,
+                            candidates,
+                            True,
+                            failed,
+                        )
+                    elif isinstance(command, PlanRequest):
+                        identity = (command.key.client_id, command.key.rid)
+                        if keys.get(identity) == command.key:
+                            engine.plan(command.key, command.round_id, command.candidates)
+                    elif isinstance(command, OutcomeMessage):
+                        identity = (command.key.client_id, command.key.rid)
+                        if keys.get(identity) != command.key:
+                            continue
+                        engine.commit(
+                            command.key,
+                            command.round_id,
+                            command.tokens,
+                            command.accepted_length,
+                            command.recovery_token,
+                            command.finished,
+                        )
+                        if command.finished:
+                            keys.pop(identity, None)
+                    elif isinstance(command, DiscardRequest):
+                        identity = (command.key.client_id, command.key.rid)
+                        if keys.get(identity) == command.key:
+                            engine.discard(command.key)
+                            keys.pop(identity, None)
+                    elif isinstance(command, SnapshotRequest):
+                        events.put(SnapshotMessage(command.ticket, engine.snapshot()))
+                    else:
+                        raise TypeError(f"Unsupported Draft command: {type(command).__name__}")
+                except Exception:
+                    events.put(
+                        ErrorMessage(
+                            operation=type(command).__name__,
+                            detail=get_exception_traceback(),
+                            key=getattr(command, "key", None),
+                            round_id=getattr(command, "round_id", None),
+                        )
                     )
-                    publish(
-                        command.key,
-                        command.round_id,
-                        candidates,
-                        True,
-                        failed,
-                    )
-                elif isinstance(command, PlanRequest):
-                    identity = (command.key.client_id, command.key.rid)
-                    if keys.get(identity) == command.key:
-                        engine.plan(command.key, command.round_id, command.candidates)
-                elif isinstance(command, OutcomeMessage):
-                    identity = (command.key.client_id, command.key.rid)
-                    if keys.get(identity) != command.key:
-                        continue
-                    engine.commit(
-                        command.key,
-                        command.round_id,
-                        command.tokens,
-                        command.accepted_length,
-                        command.recovery_token,
-                        command.finished,
-                    )
-                    if command.finished:
-                        keys.pop(identity, None)
-                elif isinstance(command, DiscardRequest):
-                    identity = (command.key.client_id, command.key.rid)
-                    if keys.get(identity) == command.key:
-                        engine.discard(command.key)
-                        keys.pop(identity, None)
-                elif isinstance(command, SnapshotRequest):
-                    events.put(SnapshotMessage(command.ticket, engine.snapshot()))
-                else:
-                    raise TypeError(f"Unsupported Draft command: {type(command).__name__}")
-            except Exception:
-                events.put(
-                    ErrorMessage(
-                        operation=type(command).__name__,
-                        detail=get_exception_traceback(),
-                        key=getattr(command, "key", None),
-                        round_id=getattr(command, "round_id", None),
-                    )
-                )
     except Exception:
         events.put(ErrorMessage("startup", get_exception_traceback(), fatal=True))
     finally:

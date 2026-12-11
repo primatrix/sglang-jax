@@ -74,6 +74,7 @@ def create_dflash_relay_buffers(
     )
 
 
+@jax.named_scope("speculative/relay/update")
 def update_spec_relay_buffers(
     buffers: SpecRelayBuffers,
     future_indices,
@@ -160,6 +161,7 @@ def update_dflash_relay_buffers(
     )
 
 
+@jax.named_scope("speculative/relay/gather")
 def gather_spec_relay_buffers(
     buffers: SpecRelayBuffers,
     future_indices,

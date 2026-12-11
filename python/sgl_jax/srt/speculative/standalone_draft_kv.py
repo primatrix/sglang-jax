@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Any
 
+import jax
 import numpy as np
 
 from sgl_jax.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -24,6 +26,7 @@ class DraftKV:
         self.references: Counter[int] = Counter()
         self.copy_pages = copy_pages
 
+    @partial(jax.profiler.annotate_function, name="standalone/draft/kv/inherit_prefix")
     def initialize(self, node: DraftNode) -> bool:
         if node.req_pool_idx is not None:
             return True
@@ -71,6 +74,7 @@ class DraftKV:
                 node.processed.extend(ids)
         return slots
 
+    @partial(jax.profiler.annotate_function, name="standalone/draft/kv/reserve_slots")
     def reserve(
         self,
         nodes: Sequence[DraftNode],
@@ -103,6 +107,7 @@ class DraftKV:
             offset += width
         return slots
 
+    @partial(jax.profiler.annotate_function, name="standalone/draft/kv/cancel_reservation")
     def cancel(
         self,
         nodes: Sequence[DraftNode],
@@ -124,6 +129,7 @@ class DraftKV:
             self.allocator.free(release)
             slots[start : start + width] = 0
 
+    @partial(jax.profiler.annotate_function, name="standalone/draft/kv/trim_suffix")
     def truncate(self, node: DraftNode, keep: int) -> None:
         """Rollback a node while preserving the complete pages in its live prefix."""
         if node.req_pool_idx is None or keep >= len(node.processed):
@@ -144,6 +150,7 @@ class DraftKV:
         slots[keep : len(node.processed)] = 0
         del node.processed[keep:]
 
+    @partial(jax.profiler.annotate_function, name="standalone/draft/kv/release_pages")
     def free(self, node: DraftNode) -> None:
         if node.req_pool_idx is None:
             return

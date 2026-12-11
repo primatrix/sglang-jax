@@ -1,4 +1,5 @@
 import functools
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -122,6 +123,7 @@ class EagleDraftWorker(BaseDraftWorker):
 
     # -- BaseDraftWorker interface --
 
+    @partial(jax.profiler.annotate_function, name="speculative/host/draft/candidates")
     def draft(self, model_worker_batch: ModelWorkerBatch) -> None:
         self.padding_for_decode(model_worker_batch)
         score_list, token_list, parents_list = self.draft_forward(model_worker_batch)
@@ -198,6 +200,7 @@ class EagleDraftWorker(BaseDraftWorker):
             draft_token_num=self.speculative_num_draft_tokens,
         )
 
+    @partial(jax.profiler.annotate_function, name="speculative/host/draft/bootstrap_or_reuse")
     def prepare_for_fused_verify(self, model_worker_batch: ModelWorkerBatch):
         """Prepare only the token chain; fused verify builds tree inputs in-JIT."""
         topk_index = model_worker_batch.spec_info_padded.topk_index
@@ -210,6 +213,7 @@ class EagleDraftWorker(BaseDraftWorker):
         model_worker_batch.spec_info_padded.topk_index = token_list
         return self.hot_token_ids if has_raw_recurrent_chain else None
 
+    @partial(jax.profiler.annotate_function, name="speculative/host/draft/prefill")
     def draft_extend_for_prefill(
         self,
         model_worker_batch: ModelWorkerBatch,
@@ -266,6 +270,7 @@ class EagleDraftWorker(BaseDraftWorker):
 
         self.capture_for_decode(logits_output, forward_batch.spec_info, sel=sel)
 
+    @partial(jax.profiler.annotate_function, name="speculative/host/draft/extend")
     def draft_extend_for_decode(
         self, model_worker_batch: ModelWorkerBatch, batch_output: GenerationBatchResult
     ) -> None:
@@ -339,6 +344,7 @@ class EagleDraftWorker(BaseDraftWorker):
         draft_input.topk_index = topk_index
         draft_input.hidden_states = hidden
 
+    @partial(jax.profiler.annotate_function, name="speculative/host/draft/pad_batch")
     def padding_for_decode(
         self,
         model_worker_batch: ModelWorkerBatch,
@@ -589,6 +595,7 @@ class EagleDraftWorker(BaseDraftWorker):
             cache_loc_buffers[total_cache_loc_size] = cache_loc_cpu
         return cache_loc_cpu
 
+    @partial(jax.profiler.annotate_function, name="speculative/host/draft/collect_batch")
     def copy_model_worker_batch_to_cpu(self, model_worker_batch: ModelWorkerBatch):
         mwb = model_worker_batch
         if self.server_args.disable_overlap_schedule:

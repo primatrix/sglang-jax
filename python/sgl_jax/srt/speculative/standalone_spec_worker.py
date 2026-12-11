@@ -6,6 +6,7 @@ a standalone language model consumes unshifted tokens and owns its weights.
 """
 
 import copy
+from functools import partial
 
 import jax
 import numpy as np
@@ -53,6 +54,7 @@ class StandaloneDraftWorker(EagleDraftWorker):
         if tokenizers[0].get_vocab() != tokenizers[1].get_vocab():
             raise ValueError("STANDALONE requires identical token-ID mappings")
 
+    @partial(jax.profiler.annotate_function, name="standalone/serial/draft/prefill")
     def draft_extend_for_prefill(self, model_worker_batch, hidden_states, next_token_ids):
         # Unlike EAGLE's shifted prompt, compute the original prompt KV. The
         # first decode consumes the sampled Target anchor after allocation.
@@ -73,6 +75,7 @@ class StandaloneDraftWorker(EagleDraftWorker):
             num_tokens_for_logprob_per_batch=np.asarray(1, dtype=np.int32),
         )
 
+    @partial(jax.profiler.annotate_function, name="standalone/serial/draft/bootstrap_or_reuse")
     def prepare_for_fused_verify(self, model_worker_batch):
         self.padding_for_decode(model_worker_batch, map_hot_token_ids=False)
         spec = model_worker_batch.spec_info_padded

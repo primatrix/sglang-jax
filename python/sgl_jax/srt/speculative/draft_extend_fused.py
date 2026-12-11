@@ -179,6 +179,7 @@ def _prepare_draft_inputs(
     )
 
 
+@jax.named_scope("speculative/verify/accept_greedy")
 def _verify_greedy(
     *,
     target_hidden,
@@ -261,6 +262,7 @@ def _verify_greedy(
     )
 
 
+@jax.named_scope("speculative/verify/accept_rejection")
 def _verify_rejection_sampling(
     *,
     target_hidden,
@@ -406,6 +408,7 @@ def _verify_rejection_sampling(
     )
 
 
+@jax.named_scope("speculative/verify/prepare_chain")
 def _build_chain_verify_arrays(
     *,
     verified_id,
@@ -509,6 +512,7 @@ def _build_draft_extend(num_layers: int, topk: int):
         donate_argnames=["all_memory_pools"],
         static_argnames=["model_state_def", "num_layers", "update_relay", "dp_size"],
     )
+    @jax.named_scope("speculative/draft/extend")
     def fused_draft_extend(
         model_def,
         model_state_def,
@@ -709,6 +713,7 @@ def _repack_page_indices(
     return jnp.where(valid, gathered, jnp.zeros_like(gathered)).reshape(page_indices.shape)
 
 
+@jax.named_scope("speculative/verify/attention_metadata")
 def _make_target_verify_metadata(
     old_metadata,
     verify_seq_lens,
@@ -777,6 +782,7 @@ def _make_target_verify_metadata(
     )
 
 
+@jax.named_scope("speculative/draft/extend_attention_metadata")
 def _make_draft_extend_metadata(
     old_metadata,
     draft_seq_lens,
@@ -843,6 +849,7 @@ def _make_draft_extend_metadata(
     )
 
 
+@jax.named_scope("speculative/draft/decode_attention_metadata")
 def _make_eagle3_decode_metadata(
     old_metadata,
     seq_lens,
@@ -934,6 +941,7 @@ def _build_eagle3_recurrent_draft_extend(
     """Build recurrent Draft steps; an optional ranker returns SSD branch choices."""
     assert topk == 1, "Fused recurrent EAGLE3 draft extend only supports topk=1"
 
+    @jax.named_scope("select_candidates")
     def select_tokens(logits, hot_token_ids):
         if candidate_ranker is None:
             raw, mapped = _eagle3_raw_and_mapped_token_from_logits(logits, hot_token_ids)
@@ -953,6 +961,15 @@ def _build_eagle3_recurrent_draft_extend(
         jax.jit,
         donate_argnames=["memory_pools"],
         static_argnames=["model_state_def", "num_steps", "update_relay", "dp_size"],
+    )
+    @jax.named_scope(
+        "standalone/ssd/draft/recurrent"
+        if candidate_ranker is not None
+        else (
+            "standalone/serial/draft/recurrent"
+            if standalone
+            else "speculative/eagle3/draft/recurrent"
+        )
     )
     def fused_eagle3_draft_extend(
         model_def,
@@ -1001,29 +1018,30 @@ def _build_eagle3_recurrent_draft_extend(
         )
         forward_batch.spec_info.hidden_states = target_hidden
 
-        output, pool_updates, _, _ = model(forward_batch, memory_pools, logits_metadata)
-        memory_pools.replace_all(pool_updates)
+        with jax.named_scope("extend_prefix"):
+            output, pool_updates, _, _ = model(forward_batch, memory_pools, logits_metadata)
+            memory_pools.replace_all(pool_updates)
 
-        last_idx = draft_logits_indices
-        if logits_metadata.accept_lens is not None:
-            last_idx = last_idx - (forward_batch.extend_seq_lens - logits_metadata.accept_lens)
-            last_idx = jnp.where(forward_batch.extend_seq_lens > 0, last_idx, 0)
-        if dp_size > 1:
-            per_dp_tokens = output.hidden_states.shape[0] // dp_size
-            per_dp_bs = last_idx.shape[0] // dp_size
-            rank_ids = jnp.arange(last_idx.shape[0], dtype=jnp.int32) // per_dp_bs
-            last_idx = last_idx + rank_ids * per_dp_tokens
-        selected_stage0_hidden = _gather_rows_preserve_sharding(
-            output.hidden_states,
-            last_idx,
-        )
+            last_idx = draft_logits_indices
+            if logits_metadata.accept_lens is not None:
+                last_idx = last_idx - (forward_batch.extend_seq_lens - logits_metadata.accept_lens)
+                last_idx = jnp.where(forward_batch.extend_seq_lens > 0, last_idx, 0)
+            if dp_size > 1:
+                per_dp_tokens = output.hidden_states.shape[0] // dp_size
+                per_dp_bs = last_idx.shape[0] // dp_size
+                rank_ids = jnp.arange(last_idx.shape[0], dtype=jnp.int32) // per_dp_bs
+                last_idx = last_idx + rank_ids * per_dp_tokens
+            selected_stage0_hidden = _gather_rows_preserve_sharding(
+                output.hidden_states,
+                last_idx,
+            )
 
-        raw_token, token = select_tokens(
-            output.next_token_logits,
-            hot_token_ids,
-        )
-        raw_tokens = [raw_token]
-        hidden = selected_stage0_hidden
+            raw_token, token = select_tokens(
+                output.next_token_logits,
+                hot_token_ids,
+            )
+            raw_tokens = [raw_token]
+            hidden = selected_stage0_hidden
 
         # The first call above extends the accepted target tokens. Remaining
         # calls are true recurrent EAGLE3 decode steps: each consumes the
@@ -1039,35 +1057,36 @@ def _build_eagle3_recurrent_draft_extend(
         logits_metadata.logits_indices = None
 
         for step in range(1, num_steps):
-            decode_seq_lens = jnp.where(
-                valid_draft_slots,
-                next_new_seq_lens + step - (0 if standalone else 1),
-                jnp.zeros_like(next_new_seq_lens),
-            )
-            forward_batch.input_ids = token
-            forward_batch.positions = decode_seq_lens - (1 if standalone else 0)
-            forward_batch.seq_lens = decode_seq_lens
-            forward_batch.spec_info.hidden_states = hidden
-            forward_batch.attn_backend.forward_metadata = _make_eagle3_decode_metadata(
-                base_metadata,
-                decode_seq_lens,
-                draft_allocate_lens,
-                page_size=forward_batch.attn_backend.page_size,
-                dp_size=dp_size,
-            )
+            with jax.named_scope(f"decode_step_{step}"):
+                decode_seq_lens = jnp.where(
+                    valid_draft_slots,
+                    next_new_seq_lens + step - (0 if standalone else 1),
+                    jnp.zeros_like(next_new_seq_lens),
+                )
+                forward_batch.input_ids = token
+                forward_batch.positions = decode_seq_lens - (1 if standalone else 0)
+                forward_batch.seq_lens = decode_seq_lens
+                forward_batch.spec_info.hidden_states = hidden
+                forward_batch.attn_backend.forward_metadata = _make_eagle3_decode_metadata(
+                    base_metadata,
+                    decode_seq_lens,
+                    draft_allocate_lens,
+                    page_size=forward_batch.attn_backend.page_size,
+                    dp_size=dp_size,
+                )
 
-            output, pool_updates, _, _ = model(
-                forward_batch,
-                memory_pools,
-                logits_metadata,
-            )
-            memory_pools.replace_all(pool_updates)
-            raw_token, token = select_tokens(
-                output.next_token_logits,
-                hot_token_ids,
-            )
-            hidden = output.hidden_states
-            raw_tokens.append(raw_token)
+                output, pool_updates, _, _ = model(
+                    forward_batch,
+                    memory_pools,
+                    logits_metadata,
+                )
+                memory_pools.replace_all(pool_updates)
+                raw_token, token = select_tokens(
+                    output.next_token_logits,
+                    hot_token_ids,
+                )
+                hidden = output.hidden_states
+                raw_tokens.append(raw_token)
 
         # Persist draft-vocabulary ids. padding_for_decode applies d2t once
         # when the chain is consumed, which also makes a width-1 bootstrap
@@ -1127,6 +1146,7 @@ def _build_verify(topk: int):
             "rebuild_verify_metadata",
         ],
     )
+    @jax.named_scope("speculative/target/verify")
     def fused_verify(
         target_model_def,
         target_model_state_def,
@@ -1405,6 +1425,7 @@ def _build_prefill(num_layers: int, topk: int):
             "update_relay",
         ],
     )
+    @jax.named_scope("speculative/prefill")
     def fused_prefill(
         target_model_def,
         target_model_state_def,
@@ -1526,6 +1547,7 @@ def _build_prefill(num_layers: int, topk: int):
     return fused_prefill
 
 
+@partial(jax.profiler.annotate_function, name="speculative/host/verify/prepare")
 def _prepare_verify(
     draft_worker,
     model_worker_batch,
@@ -1625,6 +1647,7 @@ def _prepare_device_array(value, sharding, name: str | None = None):
     return device_array(value, sharding=sharding)
 
 
+@partial(jax.profiler.annotate_function, name="speculative/host/prepare_logits_metadata")
 def _prepare_logits_metadata(batch, mesh, *, include_accept_lens: bool = True):
     from sgl_jax.srt.layers.logits_processor import LogitsMetadata
 
@@ -1667,6 +1690,7 @@ def _prepare_logits_metadata(batch, mesh, *, include_accept_lens: bool = True):
     )
 
 
+@partial(jax.profiler.annotate_function, name="speculative/host/prepare_forward_batch")
 def _make_forward_batch(batch, model_runner):
     from sgl_jax.srt.eplb.expert_location import get_global_expert_location_metadata
     from sgl_jax.srt.model_executor.forward_batch_info import ForwardBatch
@@ -1776,6 +1800,7 @@ def prepare_forward_batch_for_prefill(spec_worker, model_worker_batch):
     return model_worker_batch.forward_batch
 
 
+@partial(jax.profiler.annotate_function, name="speculative/host/draft/submit_extend")
 def launch_fused_draft_extend_for_decode(
     draft_worker,
     model_worker_batch,
@@ -1932,6 +1957,7 @@ def launch_fused_draft_extend_for_decode(
     )
 
 
+@partial(jax.profiler.annotate_function, name="speculative/host/draft/collect_recurrent")
 def restore_draft_extend_result(draft_worker, model_worker_batch, pending_result):
     if pending_result is None:
         return
@@ -1976,6 +2002,7 @@ def draft_extend_for_decode(draft_worker, model_worker_batch, batch_output):
     restore_draft_extend_result(draft_worker, model_worker_batch, pending_result)
 
 
+@partial(jax.profiler.annotate_function, name="speculative/host/draft/submit_recurrent")
 def launch_eagle3_recurrent_draft_extend_for_decode(
     draft_worker,
     model_worker_batch,
@@ -2161,6 +2188,7 @@ def eagle3_recurrent_draft_extend_for_decode(
     restore_draft_extend_result(draft_worker, model_worker_batch, pending_result)
 
 
+@partial(jax.profiler.annotate_function, name="speculative/host/prefill")
 def spec_prefill(spec_worker, model_worker_batch, launch_done=None, *, update_relay=False):
     """Run greedy prefill target forward and MTP draft-extend in one JIT."""
     from sgl_jax.srt.managers.scheduler import GenerationBatchResult
@@ -2348,6 +2376,7 @@ def spec_prefill_overlap(spec_worker, model_worker_batch):
     return spec_prefill(spec_worker, model_worker_batch, update_relay=True)
 
 
+@partial(jax.profiler.annotate_function, name="speculative/host/verify")
 def spec_decode_verify(
     spec_worker,
     model_worker_batch,
@@ -2586,6 +2615,7 @@ def spec_decode(spec_worker, model_worker_batch, cur_allocate_lens):
     return spec_decode_draft_extend(spec_worker, model_worker_batch, batch_output)
 
 
+@partial(jax.profiler.annotate_function, name="speculative/host/recurrent_overlap")
 def spec_decode_eagle3_overlap(spec_worker, model_worker_batch, cur_allocate_lens):
     """Launch fused EAGLE3 verify/recurrent draft and publish the next relay state."""
     draft_worker = spec_worker.draft_worker

@@ -7,7 +7,10 @@ import multiprocessing as mp
 import os
 import queue
 from collections.abc import Mapping, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Protocol
+
+import jax
 
 from sgl_jax.srt.speculative.standalone_devices import (
     TPU_PROCESS_ENV,
@@ -201,6 +204,7 @@ class DraftProcessTransport:
                 else:
                     os.environ[name] = value
 
+    @partial(jax.profiler.annotate_function, name="standalone/ssd/target/enqueue_command")
     def send(self, message: DraftCommand) -> None:
         if not self._process.is_alive():
             raise RuntimeError(
@@ -208,6 +212,7 @@ class DraftProcessTransport:
             )
         self._command_queue.put(message)
 
+    @partial(jax.profiler.annotate_function, name="standalone/ssd/target/wait_event")
     def receive(self, timeout: float | None = None) -> DraftEvent:
         return self._event_queue.get(timeout=timeout)
 

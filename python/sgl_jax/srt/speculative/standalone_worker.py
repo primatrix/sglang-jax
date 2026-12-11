@@ -10,6 +10,7 @@ import threading
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import jax
@@ -213,7 +214,7 @@ class StandaloneWorker:
                     self.stopping = True
                     self.condition.notify_all()
                 return
-            with self.condition:
+            with jax.profiler.TraceAnnotation("standalone/ssd/target/apply_event"), self.condition:
                 if isinstance(event, BranchCandidateMessage):
                     state = self.requests.get(event.key.rid)
                     if state is not None and state.key == event.key and state.receive_branch(event):
@@ -254,6 +255,7 @@ class StandaloneWorker:
                     self.stats["unknown_draft_messages"] += 1
                 self.condition.notify_all()
 
+    @partial(jax.profiler.annotate_function, name="standalone/target/open_request")
     def open(self, req: Req) -> None:
         if not self.eligible(req):
             return
@@ -267,6 +269,7 @@ class StandaloneWorker:
         if command is not None:
             self.transport.send(command)
 
+    @partial(jax.profiler.annotate_function, name="standalone/target/commit_and_send_outcome")
     def commit(self, req: Req, previous_output_len: int) -> None:
         command = None
         with self.condition:
@@ -307,6 +310,7 @@ class StandaloneWorker:
                 state.pending_outcome = None
         self.transport.send(command)
 
+    @partial(jax.profiler.annotate_function, name="standalone/target/discard_request")
     def discard(self, req: Req) -> None:
         with self.condition:
             state = self.requests.pop(req.rid, None)
@@ -323,6 +327,7 @@ class StandaloneWorker:
         self.transport.close()
         self.receiver.join(timeout=5)
 
+    @partial(jax.profiler.annotate_function, name="standalone/serial/target/wait_candidates")
     def _wait_for_serial(self, states: Sequence[_TargetRequest | None]) -> None:
         with self.condition:
             while any(
@@ -356,98 +361,103 @@ class StandaloneWorker:
                     budget -= 1
         return limits
 
+    @partial(jax.profiler.annotate_function, name="standalone/ssd/target/round")
     def verify(self, batch: ScheduleBatch) -> VerifyResult | None:
         info = batch.reqs_info[0]
         reqs = info.reqs
         if not reqs or len(reqs) > self.max_width or any(not self.eligible(req) for req in reqs):
             return None
-        limits = self._candidate_limits(reqs)
-        commands = []
-        with self.condition:
-            states = [self.requests.get(req.rid) for req in reqs]
-            if self.mode == "serial":
-                for state, limit in zip(states, limits, strict=True):
-                    if state is not None and limit and not state.generate_requested:
-                        state.generate_requested = True
-                        commands.append(GenerateRequest(state.key, state.round_id, limit))
-        if commands:
-            self.transport.send(GenerateBatchRequest(tuple(commands)))
-            self._wait_for_serial(
-                [state for state, limit in zip(states, limits, strict=True) if limit]
-            )
-
-        with self.condition:
-            waiting = [
-                state
-                for state, limit in zip(states, limits, strict=True)
-                if state is not None and limit
-            ]
-            if self.mode == "ssd" and waiting and self.wait_seconds > 0:
-                self.condition.wait_for(
-                    lambda: all(state.failed or state.candidates for state in waiting),
-                    timeout=self.wait_seconds,
-                )
-            candidates = []
-            plans = []
-            for state, limit in zip(states, limits, strict=True):
-                ready = list(state.candidates[:limit]) if state is not None else []
-                self.stats["model_candidates"] += len(ready)
-                if state is not None and not ready and limit:
-                    ready = ngram_proposals(state.committed, limit)
-                    self.stats["ngram_candidates"] += len(ready)
-                candidates.append(ready)
-                if state is not None and self.mode == "ssd":
-                    plans.append(PlanRequest(state.key, state.round_id, tuple(ready)))
-            if not any(candidates):
-                self.stats["target_only_steps"] += 1
-                return None
-        for command in plans:
-            self.transport.send(command)
-
-        widths = np.array([len(ids) + 1 for ids in candidates], dtype=np.int32)
-        rows = info.req_pool_indices
-        pool, allocator = self.target.get_memory_pool()
-        starts = info.seq_lens.copy()
-        if _allocate(pool, allocator, rows, starts, widths - 1) is None:
+        with jax.profiler.TraceAnnotation("standalone/ssd/target/select_candidates"):
+            limits = self._candidate_limits(reqs)
+            commands = []
             with self.condition:
-                self.stats["target_kv_fallbacks"] += 1
-            return None
-        inputs = [
-            [int(anchor), *ids] for anchor, ids in zip(info.input_ids, candidates, strict=True)
-        ]
-        slots = np.concatenate(
-            [
-                pool.req_to_token[row, start - 1 : start + width - 1]
-                for row, start, width in zip(rows, starts, widths, strict=True)
+                states = [self.requests.get(req.rid) for req in reqs]
+                if self.mode == "serial":
+                    for state, limit in zip(states, limits, strict=True):
+                        if state is not None and limit and not state.generate_requested:
+                            state.generate_requested = True
+                            commands.append(GenerateRequest(state.key, state.round_id, limit))
+            if commands:
+                self.transport.send(GenerateBatchRequest(tuple(commands)))
+                self._wait_for_serial(
+                    [state for state, limit in zip(states, limits, strict=True) if limit]
+                )
+
+            with self.condition:
+                waiting = [
+                    state
+                    for state, limit in zip(states, limits, strict=True)
+                    if state is not None and limit
+                ]
+                if self.mode == "ssd" and waiting and self.wait_seconds > 0:
+                    self.condition.wait_for(
+                        lambda: all(state.failed or state.candidates for state in waiting),
+                        timeout=self.wait_seconds,
+                    )
+                candidates = []
+                plans = []
+                for state, limit in zip(states, limits, strict=True):
+                    ready = list(state.candidates[:limit]) if state is not None else []
+                    self.stats["model_candidates"] += len(ready)
+                    if state is not None and not ready and limit:
+                        ready = ngram_proposals(state.committed, limit)
+                        self.stats["ngram_candidates"] += len(ready)
+                    candidates.append(ready)
+                    if state is not None and self.mode == "ssd":
+                        plans.append(PlanRequest(state.key, state.round_id, tuple(ready)))
+                if not any(candidates):
+                    self.stats["target_only_steps"] += 1
+                    return None
+            for command in plans:
+                self.transport.send(command)
+
+        with jax.profiler.TraceAnnotation("standalone/ssd/target/prepare_verify"):
+            widths = np.array([len(ids) + 1 for ids in candidates], dtype=np.int32)
+            rows = info.req_pool_indices
+            pool, allocator = self.target.get_memory_pool()
+            starts = info.seq_lens.copy()
+            if _allocate(pool, allocator, rows, starts, widths - 1) is None:
+                with self.condition:
+                    self.stats["target_kv_fallbacks"] += 1
+                return None
+            inputs = [
+                [int(anchor), *ids] for anchor, ids in zip(info.input_ids, candidates, strict=True)
             ]
-        )
-        work = _worker_batch(
-            self.target,
-            acc_global_bid(),
-            rows,
-            starts - 1,
-            inputs,
-            slots,
-            decode=bool(np.all(widths == 1)),
-            verify_buckets=self.verify_buckets,
-        )
-        with jax.profiler.TraceAnnotation("ssd_target_verify"):
+            slots = np.concatenate(
+                [
+                    pool.req_to_token[row, start - 1 : start + width - 1]
+                    for row, start, width in zip(rows, starts, widths, strict=True)
+                ]
+            )
+            work = _worker_batch(
+                self.target,
+                acc_global_bid(),
+                rows,
+                starts - 1,
+                inputs,
+                slots,
+                decode=bool(np.all(widths == 1)),
+                verify_buckets=self.verify_buckets,
+            )
+        with jax.profiler.TraceAnnotation("standalone/ssd/target/execute_verify"):
             predictions, misses = _predict(self.target, work)
             self.stats["target_compile_misses"] += misses
 
-        offset = 0
-        outputs, accepted = [], []
-        for ids, width in zip(candidates, widths, strict=True):
-            selected = predictions[offset : offset + width]
-            tokens, count = verify_greedy(ids, selected) if ids else ([int(selected[0])], 0)
-            outputs.append(tokens)
-            accepted.append(count)
-            offset += width
-        with self.condition:
-            self.stats["verify_steps"] += 1
-            self.stats["verified_candidates"] += sum(map(len, candidates))
+        with jax.profiler.TraceAnnotation("standalone/ssd/target/accept_predictions"):
+            offset = 0
+            outputs, accepted = [], []
+            for ids, width in zip(candidates, widths, strict=True):
+                selected = predictions[offset : offset + width]
+                tokens, count = verify_greedy(ids, selected) if ids else ([int(selected[0])], 0)
+                outputs.append(tokens)
+                accepted.append(count)
+                offset += width
+            with self.condition:
+                self.stats["verify_steps"] += 1
+                self.stats["verified_candidates"] += sum(map(len, candidates))
         return work.bid, outputs, accepted, widths, misses
 
+    @partial(jax.profiler.annotate_function, name="standalone/ssd/target/trim_rejected_kv")
     def finish_verify(
         self,
         batch: ScheduleBatch,

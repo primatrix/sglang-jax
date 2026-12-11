@@ -80,6 +80,7 @@ def _trim(pool, allocator, row, keep, end):
     slots[keep:end] = 0
 
 
+@partial(jax.profiler.annotate_function, name="standalone/host/prepare_model_batch")
 def _worker_batch(
     worker,
     bid,
@@ -153,6 +154,7 @@ def _worker_batch(
 
 
 @partial(jax.jit, static_argnames=("mesh", "count"))
+@jax.named_scope("standalone/draft/rank_candidates")
 def _draft_topk(logits, mesh, count):
     """Exchange only local winners across vocabulary shards."""
 
@@ -175,6 +177,7 @@ def _draft_topk(logits, mesh, count):
     return select(logits)
 
 
+@partial(jax.profiler.annotate_function, name="standalone/host/submit_model")
 def _predict_async(worker, batch, top_k=1):
     with jax.set_mesh(worker.mesh):
         logits, _, misses = worker.forward_batch_generation(batch, skip_sample=True)
@@ -192,6 +195,7 @@ def _predict(worker, batch, top_k=1):
     return np.asarray(jax.device_get(ids)), misses
 
 
+@partial(jax.profiler.annotate_function, name="standalone/ssd/draft/prepare_and_submit_recurrent")
 def _predict_recurrent_async(worker, batch, allocated_lens, steps):
     """Use the shared EAGLE3 recurrence for an independent SSD Draft batch."""
     from sgl_jax.srt.speculative.draft_extend_fused import (
@@ -251,6 +255,7 @@ def _predict_recurrent_async(worker, batch, allocated_lens, steps):
 
 
 @partial(jax.jit, donate_argnums=(0,))
+@jax.named_scope("standalone/ssd/kv/copy_private_pages")
 def _copy_draft_pages(buffers, sources, destinations):
     """Batch private-tail copies across layers, retaining the KV sharding."""
     return [
@@ -387,6 +392,7 @@ class _DraftEngine:
                 source = original
         self.pending_page_copies.append((source, destination))
 
+    @partial(jax.profiler.annotate_function, name="standalone/draft/precompile_model")
     def _precompile_draft(self) -> None:
         """Warm the skip-sampling path before an asynchronous Target can outrun it."""
         token_buckets, bs_buckets, _ = self.draft.get_precompile_paddings()
@@ -428,6 +434,7 @@ class _DraftEngine:
                     "STANDALONE Draft warmed bs=%d tokens=%s", batch_size, count or batch_size
                 )
 
+    @partial(jax.profiler.annotate_function, name="standalone/ssd/draft/precompile_recurrent")
     def _precompile_recurrent(self) -> None:
         """Compile fixed-width decode chains before asynchronous serving."""
         tokens, buckets, _ = self.draft.get_precompile_paddings()
@@ -466,6 +473,7 @@ class _DraftEngine:
                         self.draft_kv.free(node)
                 logger.info("SSD recurrent Draft warmed bs=%d steps=%d", batch_size, steps)
 
+    @partial(jax.profiler.annotate_function, name="standalone/draft/open_request")
     def open(self, request_key: RequestKey, prefix: Sequence[int]) -> None:
         with self.condition:
             if request_key not in self.requests:
@@ -474,6 +482,7 @@ class _DraftEngine:
                 )
                 self.condition.notify_all()
 
+    @partial(jax.profiler.annotate_function, name="standalone/ssd/draft/receive_plan")
     def plan(
         self,
         request_key: RequestKey,
@@ -496,6 +505,7 @@ class _DraftEngine:
     ) -> tuple[tuple[int, ...], bool]:
         return self.generate_batch([(request_key, round_id, count)])[0]
 
+    @partial(jax.profiler.annotate_function, name="standalone/serial/draft/generate_batch")
     def generate_batch(
         self, requests: Sequence[tuple[RequestKey, int, int]]
     ) -> list[tuple[tuple[int, ...], bool]]:
@@ -522,6 +532,7 @@ class _DraftEngine:
                 for state, (_key, _round_id, count) in zip(states, requests, strict=True)
             ]
 
+    @partial(jax.profiler.annotate_function, name="standalone/draft/apply_target_outcome")
     def commit(
         self,
         request_key: RequestKey,
@@ -572,6 +583,7 @@ class _DraftEngine:
         if publication is not None:
             self.publish(*publication, False, False)
 
+    @partial(jax.profiler.annotate_function, name="standalone/draft/discard_request")
     def discard(self, request_key: RequestKey) -> None:
         with self.condition:
             state = self.requests.pop(request_key, None)
@@ -719,7 +731,7 @@ class _DraftEngine:
         owned: set[DraftNode] = set()
         prepared: _PreparedDraft | None = None
         while True:
-            with self.condition:
+            with jax.profiler.TraceAnnotation("standalone/ssd/draft/schedule"), self.condition:
                 if self.stopping:
                     if prepared is not None:
                         prepared.cancel(self.draft_kv)
@@ -793,7 +805,7 @@ class _DraftEngine:
                     self.stats["draft_prepared_discarded"] += 1
                 if not selected:
                     self.producer_phase = "idle"
-                    with jax.profiler.TraceAnnotation("ssd_draft_wait_for_target"):
+                    with jax.profiler.TraceAnnotation("standalone/ssd/draft/wait_for_work"):
                         self.condition.wait()
                     continue
 
@@ -816,56 +828,63 @@ class _DraftEngine:
             ):
                 steps = chain_width
             try:
-                copies = getattr(self, "pending_page_copies", [])
-                if copies:
-                    from sgl_jax.srt.speculative.draft_extend_fused import (
-                        _count_pjit_cpp_cache_miss,
-                    )
+                with jax.profiler.TraceAnnotation("standalone/ssd/draft/prepare_batch"):
+                    copies = getattr(self, "pending_page_copies", [])
+                    with jax.profiler.TraceAnnotation("standalone/ssd/draft/copy_kv"):
+                        if copies:
+                            from sgl_jax.srt.speculative.draft_extend_fused import (
+                                _count_pjit_cpp_cache_miss,
+                            )
 
-                    # Only the producer mutates KV. Previous forwards have been
-                    # drained, and source pages stay live through initialization.
-                    runner = self.draft.model_runner
-                    bucket = 1 << (len(copies) - 1).bit_length()
-                    padded = copies + [(0, 0)] * (bucket - len(copies))
-                    sources, destinations = np.asarray(padded, dtype=np.int32).T
-                    with jax.set_mesh(self.draft.mesh), _count_pjit_cpp_cache_miss() as count:
-                        buffers = _copy_draft_pages(
-                            runner.token_to_kv_pool.kv_buffer, sources, destinations
+                            # Only the producer mutates KV. Previous forwards have been
+                            # drained, and source pages stay live through initialization.
+                            runner = self.draft.model_runner
+                            bucket = 1 << (len(copies) - 1).bit_length()
+                            padded = copies + [(0, 0)] * (bucket - len(copies))
+                            sources, destinations = np.asarray(padded, dtype=np.int32).T
+                            with (
+                                jax.set_mesh(self.draft.mesh),
+                                _count_pjit_cpp_cache_miss() as count,
+                            ):
+                                buffers = _copy_draft_pages(
+                                    runner.token_to_kv_pool.kv_buffer, sources, destinations
+                                )
+                            runner.memory_pools.replace_all(buffers)
+                            self.stats["draft_compile_misses"] += count()
+                            self.stats["draft_copied_tail_pages"] += len(copies)
+                            copies.clear()
+                    if prepared is not None:
+                        work = prepared.work
+                        # The token is the only unknown field in a prepared decode.
+                        work.input_ids[: len(nodes)] = [ids[0] for ids in inputs]
+                        for node, ids in zip(nodes, inputs, strict=True):
+                            node.processed.extend(ids)
+                        prepared = None
+                        self.stats["draft_prepared_reused"] += 1
+                    else:
+                        slots = self.draft_kv.allocate(nodes, inputs)
+                        if slots is None:
+                            raise RuntimeError("Draft KV exhausted")
+                        if steps > 1:
+                            extra = self.draft_kv.allocate(
+                                nodes, [[0] * (steps - 1) for _ in nodes]
+                            )
+                            if extra is None:
+                                steps = 1
+                        rows = np.array([node.req_pool_idx for node in nodes], dtype=np.int32)
+                        work = _worker_batch(
+                            self.draft,
+                            0,
+                            rows,
+                            starts,
+                            inputs,
+                            slots,
+                            decode=all(len(ids) == 1 for ids in inputs),
+                            allocated_ends=[len(node.processed) for node in nodes],
                         )
-                    runner.memory_pools.replace_all(buffers)
-                    self.stats["draft_compile_misses"] += count()
-                    self.stats["draft_copied_tail_pages"] += len(copies)
-                    copies.clear()
-                if prepared is not None:
-                    work = prepared.work
-                    # The token is the only unknown field in a prepared decode.
-                    work.input_ids[: len(nodes)] = [ids[0] for ids in inputs]
-                    for node, ids in zip(nodes, inputs, strict=True):
-                        node.processed.extend(ids)
-                    prepared = None
-                    self.stats["draft_prepared_reused"] += 1
-                else:
-                    slots = self.draft_kv.allocate(nodes, inputs)
-                    if slots is None:
-                        raise RuntimeError("Draft KV exhausted")
-                    if steps > 1:
-                        extra = self.draft_kv.allocate(nodes, [[0] * (steps - 1) for _ in nodes])
-                        if extra is None:
-                            steps = 1
-                    rows = np.array([node.req_pool_idx for node in nodes], dtype=np.int32)
-                    work = _worker_batch(
-                        self.draft,
-                        0,
-                        rows,
-                        starts,
-                        inputs,
-                        slots,
-                        decode=all(len(ids) == 1 for ids in inputs),
-                        allocated_ends=[len(node.processed) for node in nodes],
-                    )
                 started = time.perf_counter()
                 self.producer_phase = "forward"
-                with jax.profiler.TraceAnnotation("ssd_draft_submit", rows=len(nodes)):
+                with jax.profiler.TraceAnnotation("standalone/ssd/draft/submit", rows=len(nodes)):
                     if steps > 1:
                         allocated = _pad(
                             [len(node.processed) for node in nodes], len(work.seq_lens)
@@ -877,13 +896,13 @@ class _DraftEngine:
                     else:
                         pending, misses = _predict_async(self.draft, work, top_k=2)
                 try:
-                    with jax.profiler.TraceAnnotation("ssd_draft_prepare_next"):
+                    with jax.profiler.TraceAnnotation("standalone/ssd/draft/prepare_next"):
                         if not getattr(self, "use_recurrent", False):
                             prepared = self._prepare_next_decode(selected)
                 finally:
                     # Always drain submitted work before permitting KV reclamation,
                     # including when host preparation raises an exception.
-                    with jax.profiler.TraceAnnotation("ssd_draft_collect"):
+                    with jax.profiler.TraceAnnotation("standalone/ssd/draft/collect"):
                         self.producer_phase = "collect"
                         predictions = np.asarray(jax.device_get(pending))
                         if steps == 1:
@@ -910,55 +929,65 @@ class _DraftEngine:
                     self.publish(request_key, round_id, (), False, True)
                 continue
 
-            publications = []
-            branch_publications = []
-            with self.condition:
-                for (request_key, state, node, end, position), ranked in zip(selected, predictions):
-                    current = self.requests.get(request_key)
-                    if current is not state:
-                        self.stats["draft_discarded"] += 1
-                        continue
-                    for depth, tokens in enumerate(ranked):
-                        node.predictions[end + depth] = tuple(int(token) for token in tokens)
-                        if end == position:
-                            if node.stream.publish(0, position + depth, int(tokens[0])):
-                                self.stats["draft_published"] += 1
-                            else:
-                                self.stats["draft_discarded"] += 1
-                    if node not in state.nodes():
-                        self.stats["draft_discarded"] += 1
-                        if not state.rebase_inflight(node):
+            with jax.profiler.TraceAnnotation("standalone/ssd/draft/accept_predictions"):
+                publications = []
+                branch_publications = []
+                with self.condition:
+                    for (request_key, state, node, end, position), ranked in zip(
+                        selected, predictions
+                    ):
+                        current = self.requests.get(request_key)
+                        if current is not state:
+                            self.stats["draft_discarded"] += 1
                             continue
-                        self.stats["draft_rebased_inflight"] += 1
-                        node = state.active
-                    if end == position and node is state.active and not node.external_candidates:
-                        publications.append(
-                            (
-                                request_key,
-                                state.round_id,
-                                tuple(islice(node.stream.candidates, self.draft_tokens)),
+                        for depth, tokens in enumerate(ranked):
+                            node.predictions[end + depth] = tuple(int(token) for token in tokens)
+                            if end == position:
+                                if node.stream.publish(0, position + depth, int(tokens[0])):
+                                    self.stats["draft_published"] += 1
+                                else:
+                                    self.stats["draft_discarded"] += 1
+                        if node not in state.nodes():
+                            self.stats["draft_discarded"] += 1
+                            if not state.rebase_inflight(node):
+                                continue
+                            self.stats["draft_rebased_inflight"] += 1
+                            node = state.active
+                        if (
+                            end == position
+                            and node is state.active
+                            and not node.external_candidates
+                        ):
+                            publications.append(
+                                (
+                                    request_key,
+                                    state.round_id,
+                                    tuple(islice(node.stream.candidates, self.draft_tokens)),
+                                )
                             )
-                        )
-                    elif end == position and node is not state.active:
-                        branch_publications.append(
-                            (
-                                request_key,
-                                state.round_id,
-                                tuple(node.stream.committed[len(state.active.stream.committed) :]),
-                                tuple(islice(node.stream.candidates, self.draft_tokens)),
+                        elif end == position and node is not state.active:
+                            branch_publications.append(
+                                (
+                                    request_key,
+                                    state.round_id,
+                                    tuple(
+                                        node.stream.committed[len(state.active.stream.committed) :]
+                                    ),
+                                    tuple(islice(node.stream.candidates, self.draft_tokens)),
+                                )
                             )
-                        )
-                self.stats["draft_forwards"] += steps
-                self.stats["draft_rows"] += len(nodes) * steps
-                self.stats["draft_max_batch"] = max(self.stats["draft_max_batch"], len(nodes))
-                self.stats["draft_compile_misses"] += misses
-                self.stats["draft_forward_us"] += int((time.perf_counter() - started) * 1e6)
-                self.condition.notify_all()
-            for request_key, round_id, candidates in publications:
-                self.publish(request_key, round_id, candidates, False, False)
-            for publication in branch_publications:
-                self.publish_branch(*publication)
-                self.stats["eager_branch_publications"] += 1
+                    self.stats["draft_forwards"] += steps
+                    self.stats["draft_rows"] += len(nodes) * steps
+                    self.stats["draft_max_batch"] = max(self.stats["draft_max_batch"], len(nodes))
+                    self.stats["draft_compile_misses"] += misses
+                    self.stats["draft_forward_us"] += int((time.perf_counter() - started) * 1e6)
+                    self.condition.notify_all()
+            with jax.profiler.TraceAnnotation("standalone/ssd/draft/publish_candidates"):
+                for request_key, round_id, candidates in publications:
+                    self.publish(request_key, round_id, candidates, False, False)
+                for publication in branch_publications:
+                    self.publish_branch(*publication)
+                    self.stats["eager_branch_publications"] += 1
 
     def snapshot(self) -> dict[str, Any]:
         with self.condition:
