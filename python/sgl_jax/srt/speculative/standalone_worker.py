@@ -194,6 +194,33 @@ class StandaloneWorker:
         self.receiver.start()
         logger.info("STANDALONE mode=%s draft_pid=%d", self.mode, self.draft_pid)
 
+    def _next_candidate_count(self, req: Req) -> int:
+        """Return the per-request candidate capacity for the next round."""
+        if getattr(req, "finished", lambda: False)():
+            return 0
+        params = getattr(req, "sampling_params", None)
+        max_new_tokens = getattr(params, "max_new_tokens", None)
+        # Keep the helper usable with lightweight request doubles used by unit
+        # tests and by older integrations. Real Req instances always provide
+        # both limits; absent limits mean that only the configured draft width
+        # constrains the next candidate window.
+        if max_new_tokens is None:
+            return self.draft_tokens
+        output_ids = getattr(req, "output_ids", ())
+        max_req_len = getattr(self.target, "max_req_len", None)
+        seqlen = getattr(req, "seqlen", None)
+        context_remaining = (
+            self.draft_tokens if max_req_len is None or seqlen is None else max_req_len - seqlen
+        )
+        return max(
+            0,
+            min(
+                self.draft_tokens,
+                max_new_tokens - len(output_ids) - 1,
+                context_remaining,
+            ),
+        )
+
     @staticmethod
     def eligible(req: Req) -> bool:
         params = req.sampling_params
@@ -308,6 +335,7 @@ class StandaloneWorker:
                     accepted,
                     recovery,
                     req.finished(),
+                    self._next_candidate_count(req),
                 )
             if req.finished():
                 del self.requests[req.rid]
@@ -460,6 +488,16 @@ class StandaloneWorker:
                     [state for state, limit in zip(states, limits, strict=True) if limit]
                 )
             with self.condition:
+                if self.mode == "ssd":
+                    # Snapshot readiness before any wait: was the active-path
+                    # candidate present in time for this verify round?
+                    for state, limit in zip(states, limits, strict=True):
+                        if limit == 0:
+                            continue
+                        if state is not None and len(state.candidates) >= limit:
+                            self.stats["ssd_active_ready_before_verify"] += 1
+                        else:
+                            self.stats["ssd_active_not_ready_before_verify"] += 1
                 if require_neural:
                     self._wait_for_ssd_neural(states, limits)
                 waiting = [
@@ -580,6 +618,7 @@ class StandaloneWorker:
                         state.pending_outcome[0] if state.pending_outcome is not None else None,
                         state.pending_outcome[1] if state.pending_outcome is not None else None,
                         getattr(req, "finished", lambda: False)(),
+                        self._next_candidate_count(req),
                     )
                     state.outcome_sent_round = state.round_id
             self.stats["accepted_candidates"] += min(committed_count, accepted_count)

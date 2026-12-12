@@ -51,6 +51,7 @@ class OutcomeMessage:
     accepted_length: int | None
     recovery_token: int | None
     finished: bool
+    next_candidate_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

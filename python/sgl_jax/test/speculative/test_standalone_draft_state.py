@@ -192,3 +192,38 @@ def test_inflight_suffix_rebase_requires_ancestor_and_matching_tokens():
     assert not request.rebase_inflight(old)
     stranger = DraftNode(DraftStream([10, 11, 99], 4, deque([100])))
     assert not request.rebase_inflight(stranger)
+
+
+def test_active_ready_for_branches_gates_on_window_completion():
+    from sgl_jax.srt.speculative.standalone_draft_state import DraftNode, DraftRequest
+
+    node = DraftNode(DraftStream([10], 4))
+    request = DraftRequest(node)
+    # No planned window: branch expansion is unconstrained.
+    assert request.active_ready_for_branches()
+
+    request.plan([11, 12, 13])
+    # Window planned but the active path has produced nothing yet: defer.
+    assert not request.active_ready_for_branches()
+
+    node.stream.publish(0, 1, 11)
+    node.stream.publish(0, 2, 12)
+    # Still short of the three-token window: keep deferring.
+    assert not request.active_ready_for_branches()
+
+    node.stream.publish(0, 3, 13)
+    # Active path now owns its full window: expansion may proceed.
+    assert request.active_ready_for_branches()
+
+
+def test_active_ready_for_branches_allows_failed_active_recovery():
+    from sgl_jax.srt.speculative.standalone_draft_state import DraftNode, DraftRequest
+
+    node = DraftNode(DraftStream([10], 4))
+    request = DraftRequest(node)
+    request.plan([11, 12, 13])
+    assert not request.active_ready_for_branches()
+    # A failed active path cannot be repaired itself; do not block branches,
+    # which are the recovery route, behind it.
+    node.failed = True
+    assert request.active_ready_for_branches()

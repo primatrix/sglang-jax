@@ -2050,3 +2050,134 @@ def test_old_round_error_does_not_fail_current_repair():
     assert not state.failed
     assert state.candidates == (100, 101, 102)
     assert worker.stats["stale_candidate_messages"] == 1
+
+
+def test_plan_defers_branch_expansion_until_active_repaired():
+    worker = bare_worker()
+    state = worker.requests["r"]
+    node = state.active
+
+    # Target supplied the window but the active path has produced nothing yet.
+    worker.plan("r", 0, [11, 12, 13])
+    assert worker.stats["branch_expansion_deferred"] == 1
+    assert "branches_created" not in worker.stats
+    assert not state.branches
+
+    # Fill the active window with candidates and predictions, then replan the
+    # same window (unchanged window keeps the still-empty branch dict).
+    for position, token in enumerate([11, 12, 13, 14], 1):
+        node.stream.publish(0, position, token)
+        node.predictions[position] = (token, token + 100)
+    worker.plan("r", 0, [11, 12, 13])
+    assert worker.stats["branch_expansion_deferred"] == 1
+    assert worker.stats["branches_created"] > 0
+    assert state.branches
+
+
+def test_commit_times_active_repair_until_candidate_ready():
+    from collections import deque
+
+    # Miss: outcome leaves the active path with no ready candidate. The repair
+    # timer starts and the repair is counted.
+    missed = bare_worker()
+    missed.commit("r", 0, [11])
+    assert missed.stats["active_path_repairs"] == 1
+    assert "active_candidate_ready_on_outcome" not in missed.stats
+    assert missed.requests["r"].repair_started_at is not None
+
+    # Continuation hit: a queued candidate survives the outcome, so the active
+    # path is ready immediately only when the full next window survives.
+    kept = bare_worker()
+    kept.requests["r"].active.stream.candidates = deque([11, 12, 13, 14])
+    kept.commit("r", 0, [11])
+    assert kept.stats["active_candidate_ready_on_outcome"] == 1
+    assert "active_path_repairs" not in kept.stats
+
+    # A surviving suffix is observable, but it is only partial readiness when
+    # it does not fill the next Target window.
+    partial = bare_worker()
+    partial.requests["r"].active.stream.candidates = deque([11, 12])
+    partial.commit("r", 0, [11], next_candidate_count=3)
+    assert partial.stats["active_candidate_available_on_outcome"] == 1
+    assert partial.stats["active_candidate_partial_on_outcome"] == 1
+    assert partial.stats["active_candidate_ready_on_outcome"] == 0
+    assert partial.stats["active_path_repairs"] == 1
+
+    # At the output/context limit there is no next verify window, so an empty
+    # candidate deque is not a repair and must not inflate repair timing.
+    terminal = bare_worker()
+    terminal.commit("r", 0, [11], next_candidate_count=0)
+    assert terminal.stats["active_path_repairs"] == 0
+    assert terminal.requests["r"].repair_started_at is None
+    assert kept.requests["r"].repair_started_at is None
+
+
+def test_cohort_restart_gap_and_reason_are_instrumented(monkeypatch):
+    worker = bare_worker()
+    state = worker.requests["r"]
+
+    def predict(draft, batch, previous=None):
+        if previous is None:
+            ends = (
+                np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+                if batch.extend_seq_lens is not None
+                else np.arange(batch.real_bs)
+            )
+            tokens = batch.input_ids[ends] + 1
+        else:
+            tokens = previous[:, 0] + 1
+        return np.stack([tokens, tokens + 100], axis=1), 0
+
+    monkeypatch.setattr(module, "_predict_step_async", predict)
+
+    def advance(node):
+        assert worker.draft_kv.initialize(node)
+        start = len(node.processed)
+        prefix = node.stream.committed
+        inputs = [prefix[start:]]
+        slots = worker.draft_kv.allocate([node], inputs)
+        batch = module._worker_batch(
+            worker.draft,
+            0,
+            np.array([node.req_pool_idx], np.int32),
+            np.array([start], np.int32),
+            inputs,
+            slots,
+            decode=len(inputs[0]) == 1,
+        )
+        worker._run_split_steps([("r", state, node, len(prefix), len(prefix))], batch)
+
+    advance(state.active)
+    # The first cohort has no prior collect timestamp: it is not a restart.
+    assert "draft_restarts" not in worker.stats
+    assert hasattr(worker, "_last_collect_ts")
+
+    state.plan([11, 12, 13])
+    state.prepare_branches(worker.capacity)
+    branches = list(state.branches.values())
+    for node in branches:
+        advance(node)
+
+    # Every subsequent cohort is a full-scheduling restart measured against the
+    # previous cohort's final collect, classified by its first forward's mode.
+    assert worker.stats["draft_restarts"] == len(branches)
+    assert worker.stats["draft_cohort_elapsed_us"] > 0
+    assert worker.stats["draft_cohort_non_wait_us"] > 0
+    assert worker.stats["draft_cohort_elapsed_us"] >= worker.stats["draft_cohort_non_wait_us"]
+    assert worker.stats["draft_cohort_wait_for_work_us"] == 0
+    assert worker.stats["draft_restart_decode"] + worker.stats["draft_restart_extend"] == len(
+        branches
+    )
+    worker.draft_kv.free_many(state.nodes())
+
+
+def test_verify_counts_active_candidate_readiness(monkeypatch):
+    worker, batch = small_ssd_batch(4, "ready")
+    monkeypatch.setattr(
+        standalone_module, "_predict", lambda _target, work, **_kwargs: (work.input_ids + 1, 0)
+    )
+    result = worker.verify(batch)
+    assert result is not None
+    # All four requests had their full neural window ready before verification.
+    assert worker.stats["ssd_active_ready_before_verify"] == 4
+    assert "ssd_active_not_ready_before_verify" not in worker.stats

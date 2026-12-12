@@ -59,12 +59,29 @@ class DraftRequest:
     window: tuple[int, ...] | None = None
     pending_outcome: BranchKey | None = None
     branch_accept_lengths: tuple[int, ...] | None = None
+    # Wall-clock set when a Target outcome leaves the active path without a
+    # ready candidate, cleared once the repaired active produces one. Owned by
+    # the producer thread; used only to measure outcome-to-ready latency.
+    repair_started_at: float | None = None
 
     def plan(self, candidates: Sequence[int]) -> None:
         window = tuple(candidates)
         if self.window != window:
             self.branches.clear()
             self.window = window
+
+    def active_ready_for_branches(self) -> bool:
+        """Report whether branch expansion can run without starving repair.
+
+        Branch nodes feed the next round; the active path feeds the current
+        verify. While the active path is still short of its planned window and
+        has not failed, defer branch expansion so the shared forward budget
+        repairs the active candidate first. A later scheduling pass expands the
+        branches once the active window is complete.
+        """
+        if self.window is None or self.active.failed:
+            return True
+        return self.active.stream.ahead >= len(self.window)
 
     def prepare_branches(self, capacity: int) -> int:
         """Use top-2 for corrections and top-1 for the all-accepted bonus."""

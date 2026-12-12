@@ -327,6 +327,7 @@ def _predict_step_async(worker, batch, previous_ranked=None):
             # runner's page metadata, even when that batch changes its cohort.
             forward.attn_backend = copy.copy(runner.attn_backend)
             metadata = _prepare_logits_metadata(batch, worker.mesh, include_accept_lens=False)
+            worker._ssd_metadata_rebuilds = getattr(worker, "_ssd_metadata_rebuilds", 0) + 1
     if batch.forward_mode.is_decode() and previous_ranked is None:
         # Match the shape/dtype/sharding of a device-to-device continuation.
         # Otherwise None vs Array creates two full-model decode executables
@@ -670,7 +671,13 @@ class _DraftEngine:
             if state is None or state.round_id != round_id:
                 return
             state.plan(list(candidates))
-            self.stats["branches_created"] += state.prepare_branches(self.capacity)
+            # Target supplied the window, but a still-repairing active path must
+            # claim the forward budget before branches expand off it. A later
+            # producer pass creates the branches once the active is complete.
+            if state.active_ready_for_branches():
+                self.stats["branches_created"] += state.prepare_branches(self.capacity)
+            else:
+                self.stats["branch_expansion_deferred"] += 1
             self.condition.notify_all()
 
     @partial(jax.profiler.annotate_function, name="standalone/ssd/draft/receive_plan_batch")
@@ -725,6 +732,7 @@ class _DraftEngine:
         accepted_length: int | None = None,
         recovery_token: int | None = None,
         finished: bool = False,
+        next_candidate_count: int | None = None,
     ) -> None:
         publication = None
         with self.condition:
@@ -754,15 +762,34 @@ class _DraftEngine:
             if finished:
                 del self.requests[request_key]
             else:
-                self.stats[state.commit(tokens)] += 1
+                status = state.commit(tokens)
+                self.stats[status] += 1
                 state.round_id += 1
-                if state.active.stream.candidates and not state.active.external_candidates:
+                candidate_count = (
+                    len(state.active.stream.candidates)
+                    if not state.active.external_candidates
+                    else 0
+                )
+                required = (
+                    self.draft_tokens if next_candidate_count is None else next_candidate_count
+                )
+                if candidate_count:
                     publication = (
                         request_key,
                         state.round_id,
                         tuple(islice(state.active.stream.candidates, self.draft_tokens)),
                     )
                     self.stats["branch_candidate_publications"] += 1
+                    self.stats["active_candidate_available_on_outcome"] += 1
+                    if required > 0 and candidate_count >= required:
+                        self.stats["active_candidate_ready_on_outcome"] += 1
+                    elif required > 0:
+                        self.stats["active_candidate_partial_on_outcome"] += 1
+                if required > 0 and candidate_count < required:
+                    # The repaired/promoted active path does not yet have the
+                    # number of candidates needed by the next Target round.
+                    state.repair_started_at = time.perf_counter()
+                    self.stats["active_path_repairs"] += 1
             self.condition.notify_all()
         if publication is not None:
             self.publish(*publication, False, False)
@@ -964,6 +991,23 @@ class _DraftEngine:
         Already submitted work keeps its KV until drained, including failures.
         """
         started = time.perf_counter()
+        # Gap from the previous cohort's final collect to this cohort's first
+        # submit: the full-scheduling restart the continuation pipeline cannot
+        # hide. Classify by the first forward's mode, since an extend restart
+        # recomputes a repaired prefix while a decode restart only advances.
+        last_collect = getattr(self, "_last_collect_ts", None)
+        if last_collect is not None:
+            self.stats["draft_restarts"] += 1
+            elapsed_us = int((started - last_collect) * 1e6)
+            wait_us = getattr(self, "_wait_for_work_since_collect_us", 0)
+            self.stats["draft_cohort_elapsed_us"] += elapsed_us
+            self.stats["draft_cohort_wait_for_work_us"] += wait_us
+            self.stats["draft_cohort_non_wait_us"] += max(0, elapsed_us - wait_us)
+            self._wait_for_work_since_collect_us = 0
+            if work.forward_mode.is_decode():
+                self.stats["draft_restart_decode"] += 1
+            else:
+                self.stats["draft_restart_extend"] += 1
         self.producer_phase = "forward"
         pending, misses = _predict_step_async(self.draft, work)
         for depth in range(self.draft_tokens + 1):
@@ -1067,6 +1111,9 @@ class _DraftEngine:
                     following.cancel(self.draft_kv)
                 raise
             if next_pending is None:
+                # Last step of this cohort drained. Stamp the collect so the
+                # next cohort's restart gap is measured against it.
+                self._last_collect_ts = time.perf_counter()
                 return
             assert following is not None
             selected = following.selected
@@ -1087,14 +1134,26 @@ class _DraftEngine:
                     active = state.active
                     if state.window is None and active.stream.ahead >= self.draft_tokens:
                         state.plan(list(islice(active.stream.candidates, self.draft_tokens)))
-                    self.stats["branches_created"] += state.prepare_branches(self.capacity)
+                    # Expand branches only once the active path owns its planned
+                    # window, so a repairing active keeps first claim on budget.
+                    if state.active_ready_for_branches():
+                        self.stats["branches_created"] += state.prepare_branches(self.capacity)
+                    elif state.window is not None:
+                        self.stats["branch_expansion_deferred"] += 1
                 live = self._live_nodes()
                 # Cancel before reclaiming any row referenced by the reservation.
                 if prepared is not None and any(node not in live for node in prepared.nodes):
                     prepared.cancel(self.draft_kv)
                     prepared = None
                     self.stats["draft_prepared_discarded"] += 1
-                self.draft_kv.free_many(owned - live)
+                dead = owned - live
+                if dead:
+                    release_started = time.perf_counter()
+                    self.draft_kv.free_many(dead)
+                    self.stats["draft_kv_release_us"] += int(
+                        (time.perf_counter() - release_started) * 1e6
+                    )
+                    self.stats["draft_kv_release_calls"] += 1
                 owned.intersection_update(live)
                 selected: list[DraftSelection] = []
                 inputs: list[list[int]] = []
@@ -1113,7 +1172,12 @@ class _DraftEngine:
                             continue
                         if len(selected) >= self.draft_batch_limit or budget == 0:
                             break
-                        if not self.draft_kv.initialize(node):
+                        inherit_started = time.perf_counter()
+                        initialized = self.draft_kv.initialize(node)
+                        self.stats["draft_prefix_inherit_us"] += int(
+                            (time.perf_counter() - inherit_started) * 1e6
+                        )
+                        if not initialized:
                             self.stats["draft_row_pressure"] += 1
                             continue
                         owned.add(node)
@@ -1150,7 +1214,14 @@ class _DraftEngine:
                 if not selected:
                     self.producer_phase = "idle"
                     with jax.profiler.TraceAnnotation("standalone/ssd/draft/wait_for_work"):
+                        wait_started = time.perf_counter()
                         self.condition.wait()
+                        wait_us = int((time.perf_counter() - wait_started) * 1e6)
+                        self.stats["draft_wait_for_work_us"] += wait_us
+                        self.stats["draft_wait_for_work_calls"] += 1
+                        self._wait_for_work_since_collect_us = (
+                            getattr(self, "_wait_for_work_since_collect_us", 0) + wait_us
+                        )
                     continue
 
             nodes = [item[2] for item in selected]
@@ -1166,6 +1237,7 @@ class _DraftEngine:
 
                             # Only the producer mutates KV. Previous forwards have been
                             # drained, and source pages stay live through initialization.
+                            copy_started = time.perf_counter()
                             runner = self.draft.model_runner
                             bucket = 1 << (len(copies) - 1).bit_length()
                             # Allocator order is usually monotonic, but branch
@@ -1190,6 +1262,12 @@ class _DraftEngine:
                             runner.memory_pools.replace_all(buffers)
                             self.stats["draft_compile_misses"] += count()
                             self.stats["draft_copied_tail_pages"] += len(copies)
+                            # Host scope only: dispatch and buffer updates. The
+                            # device copy runs asynchronously and is not added here.
+                            self.stats["draft_private_copy_dispatch_us"] += int(
+                                (time.perf_counter() - copy_started) * 1e6
+                            )
+                            self.stats["draft_private_copy_batches"] += 1
                             copies.clear()
                     if prepared is not None:
                         work = prepared.work
@@ -1200,7 +1278,12 @@ class _DraftEngine:
                         prepared = None
                         self.stats["draft_prepared_reused"] += 1
                     else:
+                        reserve_started = time.perf_counter()
                         slots = self.draft_kv.allocate(nodes, inputs)
+                        self.stats["draft_kv_reserve_us"] += int(
+                            (time.perf_counter() - reserve_started) * 1e6
+                        )
+                        self.stats["draft_kv_reserve_calls"] += 1
                         if slots is None:
                             raise RuntimeError("Draft KV exhausted")
                         rows = np.array([node.req_pool_idx for node in nodes], dtype=np.int32)
@@ -1273,6 +1356,14 @@ class _DraftEngine:
                         self.stats["draft_rebased_inflight"] += 1
                         node = state.active
                     if end == position and node is state.active and not node.external_candidates:
+                        if state.repair_started_at is not None:
+                            # The active path produced its first candidate after
+                            # the outcome left it empty: outcome-to-ready latency.
+                            self.stats["active_repair_ready_us"] += int(
+                                (time.perf_counter() - state.repair_started_at) * 1e6
+                            )
+                            self.stats["active_repair_ready_count"] += 1
+                            state.repair_started_at = None
                         publications.append(
                             (
                                 request_key,
@@ -1309,6 +1400,7 @@ class _DraftEngine:
                 "producer_phase": getattr(self, "producer_phase", "serial"),
                 **self.stats,
                 "draft_device_metadata_reuses": getattr(self.draft, "_ssd_metadata_reuses", 0),
+                "draft_device_metadata_rebuilds": getattr(self.draft, "_ssd_metadata_rebuilds", 0),
                 "active_requests": len(self.requests),
                 "queued_candidates": sum(
                     state.active.stream.ahead for state in self.requests.values()
