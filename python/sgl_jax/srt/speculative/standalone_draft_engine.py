@@ -462,7 +462,15 @@ class _DraftEngine:
         self.capacity = args.speculative_standalone_buffer_tokens
         self.draft_tokens = args.speculative_num_draft_tokens - 1
         lengths = args.speculative_ssd_branch_accept_lengths
-        self.branch_accept_lengths = tuple(lengths) if lengths is not None else None
+        # Keep the baseline branch policy explicit: one recovery/bonus branch
+        # for every possible accepted length in the verify window.  A missing
+        # CLI flag used to be represented by ``None`` and interpreted in two
+        # places, which made it too easy for an experiment to accidentally
+        # inherit a restricted ``2 3`` policy.  The optional flag still allows
+        # an intentional ablation, but the normal SSD path is always 0..K.
+        self.branch_accept_lengths = tuple(
+            range(self.draft_tokens + 1) if lengths is None else lengths
+        )
         self.use_split_steps = self.mode == "ssd"
         self.requests: dict[RequestKey, DraftRequest] = {}
         self.stats: Counter[str] = Counter()
