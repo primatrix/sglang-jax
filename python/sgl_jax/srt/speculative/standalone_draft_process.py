@@ -171,6 +171,7 @@ def run_standalone_draft_process(
                             command.accepted_length,
                             command.recovery_token,
                             command.finished,
+                            command.next_candidate_count,
                         )
                         if command.finished:
                             keys.pop(identity, None)

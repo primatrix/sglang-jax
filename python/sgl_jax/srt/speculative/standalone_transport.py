@@ -118,6 +118,7 @@ class SerialDraftTransport:
                     message.accepted_length,
                     message.recovery_token,
                     message.finished,
+                    message.next_candidate_count,
                 )
                 if message.finished:
                     self._keys.pop(identity, None)

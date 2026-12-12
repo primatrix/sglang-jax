@@ -303,8 +303,6 @@ def _predict_step_async(worker, batch, previous_ranked=None):
         # compact page table and row order are unchanged. Reuse the expensive
         # Eagle base metadata and refresh only the three per-step decode arrays.
         # The model JIT still rebuilds dynamic offsets from these lengths.
-        from sgl_jax.srt.speculative.draft_extend_fused import _prepare_device_array
-
         with jax.profiler.TraceAnnotation("standalone/ssd/draft/reuse_page_metadata"):
             forward = copy.copy(context.forward)
             seq_sharding = jax.typeof(context.forward.seq_lens).sharding

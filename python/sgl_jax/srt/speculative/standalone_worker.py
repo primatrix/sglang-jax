@@ -443,17 +443,7 @@ class StandaloneWorker:
                     self.stats["ssd_neural_wait_us"] += int((time.perf_counter() - started) * 1e6)
 
     def _candidate_limits(self, reqs: Sequence[Req]) -> list[int]:
-        capacities = [
-            max(
-                0,
-                min(
-                    self.draft_tokens,
-                    req.sampling_params.max_new_tokens - len(req.output_ids) - 1,
-                    self.target.max_req_len - req.seqlen,
-                ),
-            )
-            for req in reqs
-        ]
+        capacities = [self._next_candidate_count(req) for req in reqs]
         limits = [0] * len(reqs)
         budget = self.max_width - len(reqs)
         for depth in range(self.draft_tokens):
