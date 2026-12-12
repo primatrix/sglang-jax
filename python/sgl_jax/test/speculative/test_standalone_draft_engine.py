@@ -370,6 +370,7 @@ def test_verify_entrypoint_bonus_and_kv_rollback(monkeypatch, accepted):
         sampling_params=SimpleNamespace(max_new_tokens=20),
         seqlen=1,
         req_pool_idx=None,
+        finished=lambda: False,
     )
     engine.draft_pool.alloc([req])
     anchor = engine.draft_allocator.alloc_extend([0], [1], [-1], 1)
@@ -394,10 +395,18 @@ def test_verify_entrypoint_bonus_and_kv_rollback(monkeypatch, accepted):
     assert outputs == [[11, 12, 13][:accepted] + [90]]
     assert counts == [accepted]
     assert list(widths) == [4]
+    req.output_ids.extend(outputs[0])
     worker.finish_verify(batch, 0, accepted + 1, accepted, 4, outputs[0])
     assert req.kv_committed_len == accepted + 1
     assert state.pending_outcome == (accepted, 90)
     assert info.seq_lens_sum == accepted + 1
+    early = worker.transport.messages[-1]
+    assert isinstance(early, OutcomeMessage)
+    assert early.round_id == 0
+    assert early.accepted_length == accepted
+    assert early.recovery_token == 90
+    worker.commit(req, 0)
+    assert sum(isinstance(message, OutcomeMessage) for message in worker.transport.messages) == 1
 
 
 def test_verify_mixed_batch_reserves_bonus_per_request(monkeypatch):

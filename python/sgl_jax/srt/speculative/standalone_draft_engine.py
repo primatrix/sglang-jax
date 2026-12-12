@@ -268,6 +268,22 @@ def _predict_step_async(worker, batch, previous_ranked=None):
 
     runner = worker.model_runner
     context = getattr(worker, "_ssd_step_context", None)
+    same_page_mapping = (
+        context is not None
+        and batch.forward_mode.is_decode()
+        and context.work.forward_mode.is_decode()
+        and batch.cache_loc is not None
+        and context.work.cache_loc is not None
+        and np.array_equal(
+            batch.cache_loc[:: runner.attn_backend.page_size],
+            context.work.cache_loc[:: runner.attn_backend.page_size],
+        )
+        and np.array_equal(batch.req_pool_indices, context.work.req_pool_indices)
+        and len(batch.seq_lens) == len(context.work.seq_lens)
+        # CPU's test mesh is an AbstractMesh whose callback-based upload path
+        # is intentionally unsupported. TPU uses a concrete PJRT mesh.
+        and jax.default_backend() == "tpu"
+    )
     reuse = (
         context is not None
         and previous_ranked is context.ranked
@@ -280,6 +296,23 @@ def _predict_step_async(worker, batch, previous_ranked=None):
         with jax.profiler.TraceAnnotation("standalone/ssd/draft/reuse_decode_metadata"):
             forward = copy.copy(context.forward)
             forward.seq_lens, forward.positions, forward.out_cache_loc = context.next_decode
+            metadata = context.logits
+            worker._ssd_metadata_reuses = getattr(worker, "_ssd_metadata_reuses", 0) + 1
+    elif same_page_mapping:
+        # Cohort changes can rebuild ModelWorkerBatch objects even when the
+        # compact page table and row order are unchanged. Reuse the expensive
+        # Eagle base metadata and refresh only the three per-step decode arrays.
+        # The model JIT still rebuilds dynamic offsets from these lengths.
+        from sgl_jax.srt.speculative.draft_extend_fused import _prepare_device_array
+
+        with jax.profiler.TraceAnnotation("standalone/ssd/draft/reuse_page_metadata"):
+            forward = copy.copy(context.forward)
+            seq_sharding = jax.typeof(context.forward.seq_lens).sharding
+            forward.seq_lens = _prepare_device_array(batch.seq_lens, seq_sharding)
+            forward.positions = _prepare_device_array(batch.positions, seq_sharding)
+            forward.out_cache_loc = _prepare_device_array(batch.out_cache_loc, seq_sharding)
+            if previous_ranked is None:
+                forward.input_ids = _prepare_device_array(batch.input_ids, seq_sharding)
             metadata = context.logits
             worker._ssd_metadata_reuses = getattr(worker, "_ssd_metadata_reuses", 0) + 1
     else:
@@ -335,9 +368,27 @@ def _limit_draft_execution_batch(worker, max_rows: int) -> None:
     manager.cache_loc_buckets = manager._compute_cache_loc_buckets()
 
 
-@partial(jax.jit, donate_argnums=(0,))
+@partial(
+    jax.jit,
+    donate_argnums=(0,),
+    static_argnames=(
+        "sources_are_sorted",
+        "destinations_are_sorted",
+        "sources_unique",
+        "destinations_unique",
+    ),
+)
 @jax.named_scope("standalone/ssd/kv/copy_private_pages")
-def _copy_draft_pages(buffers, sources, destinations):
+def _copy_draft_pages_impl(
+    buffers,
+    sources,
+    destinations,
+    *,
+    sources_are_sorted: bool,
+    destinations_are_sorted: bool,
+    sources_unique: bool,
+    destinations_unique: bool,
+):
     """Batch private-tail copies across layers, retaining the KV sharding."""
     return [
         buffer.at[destinations].set(
@@ -345,12 +396,35 @@ def _copy_draft_pages(buffers, sources, destinations):
                 out_sharding=NamedSharding(
                     jax.typeof(buffer).sharding.mesh,
                     P(None, *jax.typeof(buffer).sharding.spec[1:]),
-                )
+                ),
+                indices_are_sorted=sources_are_sorted,
+                unique_indices=sources_unique,
             ),
             out_sharding=jax.typeof(buffer).sharding,
+            indices_are_sorted=destinations_are_sorted,
+            unique_indices=destinations_unique,
         )
         for buffer in buffers
     ]
+
+
+def _copy_draft_pages(buffers, sources, destinations):
+    """Dispatch the copy with safe scatter fast-path promises."""
+    sources = np.asarray(sources)
+    destinations = np.asarray(destinations)
+    sources_are_sorted = bool(np.all(sources[:-1] <= sources[1:]))
+    destinations_are_sorted = bool(np.all(destinations[:-1] <= destinations[1:]))
+    sources_unique = len(np.unique(sources)) == len(sources)
+    destinations_unique = len(np.unique(destinations)) == len(destinations)
+    return _copy_draft_pages_impl(
+        buffers,
+        sources,
+        destinations,
+        sources_are_sorted=sources_are_sorted,
+        destinations_are_sorted=destinations_are_sorted,
+        sources_unique=sources_unique,
+        destinations_unique=destinations_unique,
+    )
 
 
 @dataclass
@@ -928,12 +1002,35 @@ class _DraftEngine:
                                     if compacted
                                     else "standalone/ssd/draft/resize_token_handoff"
                                 ):
-                                    rows = _pad(
-                                        following.source_indices,
-                                        len(following.work.seq_lens),
-                                        -1,
+                                    source = following.source_indices
+                                    destination_size = len(following.work.seq_lens)
+                                    # A shrinking cohort often retains a
+                                    # contiguous prefix of rows. Slice the
+                                    # future directly when padding is not
+                                    # needed; this avoids a tiny device gather
+                                    # and its dispatch boundary.
+                                    contiguous = (
+                                        len(source) == destination_size
+                                        and len(source) > 0
+                                        and jax.default_backend() == "tpu"
+                                        and np.all(np.diff(source) == 1)
+                                        and isinstance(pending, jax.Array)
+                                        and int(source[-1])
+                                        < (
+                                            pending.shape[0]
+                                            if hasattr(pending, "shape")
+                                            else np.asarray(pending[1]).shape[0]
+                                        )
                                     )
-                                    handoff = _gather_draft_ranked(pending, rows)
+                                    if contiguous:
+                                        sharding = jax.typeof(pending).sharding
+                                        handoff = pending.at[
+                                            int(source[0]) : int(source[-1]) + 1
+                                        ].get(out_sharding=sharding)
+                                        self.stats["draft_handoff_slices"] += 1
+                                    else:
+                                        rows = _pad(source, destination_size, -1)
+                                        handoff = _gather_draft_ranked(pending, rows)
                                 self.stats[
                                     (
                                         "draft_cohort_compactions"
@@ -1071,8 +1168,18 @@ class _DraftEngine:
                             # drained, and source pages stay live through initialization.
                             runner = self.draft.model_runner
                             bucket = 1 << (len(copies) - 1).bit_length()
-                            padded = copies + [(0, 0)] * (bucket - len(copies))
-                            sources, destinations = np.asarray(padded, dtype=np.int32).T
+                            # Allocator order is usually monotonic, but branch
+                            # reclamation can interleave page IDs. Sort real
+                            # destinations before using the scatter fast path;
+                            # zero padding stays at the end and is harmless.
+                            pairs = np.asarray(copies, dtype=np.int32)
+                            pairs = pairs[np.argsort(pairs[:, 1], kind="stable")]
+                            padded = np.pad(
+                                pairs,
+                                ((0, bucket - len(pairs)), (0, 0)),
+                                constant_values=0,
+                            )
+                            sources, destinations = padded.T
                             with (
                                 jax.set_mesh(self.draft.mesh),
                                 _count_pjit_cpp_cache_miss() as count,

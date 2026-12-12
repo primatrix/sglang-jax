@@ -82,6 +82,10 @@ class _TargetRequest:
     failed: bool = False
     generate_requested: bool = False
     pending_outcome: tuple[int, int] | None = None
+    # The result processor can send the outcome as soon as Target verification
+    # trims KV. commit() still advances the request state later, but must not
+    # send the same round twice.
+    outcome_sent_round: int | None = None
     round_starts: dict[int, int] = field(default_factory=dict)
     branch_candidates: dict[tuple[int, ...], tuple[int, ...]] = field(default_factory=dict)
 
@@ -294,15 +298,17 @@ class StandaloneWorker:
             if state is None:
                 return
             tokens = tuple(int(token) for token in req.output_ids[previous_output_len:])
-            accepted, recovery = state.pending_outcome or (None, None)
-            command = OutcomeMessage(
-                state.key,
-                state.round_id,
-                tokens,
-                accepted,
-                recovery,
-                req.finished(),
-            )
+            already_sent = state.outcome_sent_round == state.round_id
+            if not already_sent:
+                accepted, recovery = state.pending_outcome or (None, None)
+                command = OutcomeMessage(
+                    state.key,
+                    state.round_id,
+                    tokens,
+                    accepted,
+                    recovery,
+                    req.finished(),
+                )
             if req.finished():
                 del self.requests[req.rid]
             else:
@@ -325,7 +331,9 @@ class StandaloneWorker:
                 state.failed = False
                 state.generate_requested = False
                 state.pending_outcome = None
-        self.transport.send(command)
+                state.outcome_sent_round = None
+        if command is not None:
+            self.transport.send(command)
 
     @partial(jax.profiler.annotate_function, name="standalone/target/discard_request")
     def discard(self, req: Req) -> None:
@@ -554,11 +562,30 @@ class StandaloneWorker:
         info.seq_lens[index] = keep
         info.seq_lens_sum += committed_count - 1
         req.kv_committed_len = req.kv_allocated_len = keep
+        early_command = None
         with self.condition:
             state = self.requests.get(req.rid)
-            if state is not None and output_tokens is not None and committed_count > accepted_count:
-                state.pending_outcome = (accepted_count, int(output_tokens[accepted_count]))
+            if state is not None and output_tokens is not None:
+                if committed_count > accepted_count:
+                    state.pending_outcome = (accepted_count, int(output_tokens[accepted_count]))
+                # Target has already produced the complete output token list at
+                # this point. Send the outcome while the scheduler is still
+                # processing this batch so Draft can start repair/promotion
+                # before the later commit bookkeeping runs.
+                if self.mode == "ssd" and state.outcome_sent_round != state.round_id:
+                    early_command = OutcomeMessage(
+                        state.key,
+                        state.round_id,
+                        tuple(int(token) for token in output_tokens),
+                        state.pending_outcome[0] if state.pending_outcome is not None else None,
+                        state.pending_outcome[1] if state.pending_outcome is not None else None,
+                        getattr(req, "finished", lambda: False)(),
+                    )
+                    state.outcome_sent_round = state.round_id
             self.stats["accepted_candidates"] += min(committed_count, accepted_count)
+        if early_command is not None:
+            self.stats["ssd_early_outcome_sends"] += 1
+            self.transport.send(early_command)
 
     def profile_draft(
         self,
