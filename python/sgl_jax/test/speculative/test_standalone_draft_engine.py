@@ -1046,7 +1046,10 @@ def test_split_steps_drain_one_queued_step_before_reusing_kv(monkeypatch, outcom
         worker.commit("r", 0, outcome)
         resume.set()
         assert queued.wait(5)
-        assert len(batches) == 2, "retired path must not enqueue a third forward"
+        assert len(batches) == 3, "the fenced cohort may continue while its outcome is pending"
+        with worker.condition:
+            assert worker.requests["r"].active is old
+            assert worker.requests["r"].deferred_outcome is not None
         assert old.req_pool_idx is not None, "queued work still owns its KV"
         drain.set()
         with worker.condition:
@@ -1056,7 +1059,7 @@ def test_split_steps_drain_one_queued_step_before_reusing_kv(monkeypatch, outcom
             node = worker.requests["r"].active
             assert list(node.stream.candidates) == list(range(outcome[-1] + 1, outcome[-1] + 5))
             assert node.processed == [10, *outcome, *list(node.stream.candidates)[:3]]
-            assert worker.stats["draft_discarded"] > 0
+            assert worker.stats["draft_discarded"] == 0
     finally:
         resume.set()
         drain.set()
@@ -1388,7 +1391,7 @@ def test_retiring_row_prioritizes_repair_or_compacts_survivors(
     batches, collected = [], []
 
     def predict(draft, work, previous=None):
-        if len(batches) == 2:
+        if len(batches) == 2 and not repair_needed:
             assert work.real_bs == 1
             assert len(collected) == 1, "remaining row should launch before draining step 2"
             if fail_compacted_submit:
@@ -1411,11 +1414,11 @@ def test_retiring_row_prioritizes_repair_or_compacts_survivors(
     selected = [(key, state, state.active, 1, 1) for key, state in worker.requests.items()]
     if repair_needed:
         worker._run_split_steps(selected, batch)
-        assert batches == [tuple(rows)] * 2
-        assert len(collected) == 2
-        assert list(state_b.active.stream.candidates) == [21, 22]
-        assert worker.stats["draft_active_priority_yields"] == 1
-        assert len(nodes[0].processed) == 2
+        assert batches == [tuple(rows)] * 4
+        assert len(collected) == 4
+        assert list(state_b.active.stream.candidates) == [21, 22, 23, 24]
+        assert worker.stats["outcomes_fenced"] == 1
+        assert len(nodes[0].processed) == 4
     elif fail_compacted_submit:
         with pytest.raises(RuntimeError, match="compacted submission failed"):
             worker._run_split_steps(selected, batch)

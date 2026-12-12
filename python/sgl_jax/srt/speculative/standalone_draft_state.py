@@ -58,6 +58,21 @@ class DraftRequest:
     branches: dict[BranchKey, DraftNode] = field(default_factory=dict)
     window: tuple[int, ...] | None = None
     pending_outcome: BranchKey | None = None
+    # Target may finish verification while a Draft cohort is still in flight.
+    # Keep the outcome attached to that cohort until its futures are collected
+    # so branch promotion cannot retire rows that the device still owns.
+    deferred_outcome: (
+        tuple[
+            int,
+            tuple[int, ...],
+            int | None,
+            int | None,
+            bool,
+            int | None,
+        ]
+        | None
+    ) = None
+    inflight_cohorts: int = 0
     branch_accept_lengths: tuple[int, ...] | None = None
     # Wall-clock set when a Target outcome leaves the active path without a
     # ready candidate, cleared once the repaired active produces one. Owned by

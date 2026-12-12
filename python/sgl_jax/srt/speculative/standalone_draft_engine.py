@@ -748,6 +748,22 @@ class _DraftEngine:
             if state.round_id != round_id:
                 self.stats["stale_outcomes"] += 1
                 return
+            tokens = tuple(int(token) for token in tokens)
+            if self.mode == "ssd" and state.inflight_cohorts:
+                # Do not clear branches or replace the active node while the
+                # producer still owns device futures from this request.
+                # The split-step wrapper flushes this record after collection.
+                state.deferred_outcome = (
+                    round_id,
+                    tokens,
+                    accepted_length,
+                    recovery_token,
+                    finished,
+                    next_candidate_count,
+                )
+                self.stats["outcomes_fenced"] += 1
+                self.condition.notify_all()
+                return
             if accepted_length is not None and recovery_token is not None:
                 state.pending_outcome = (accepted_length, recovery_token)
             tokens = list(tokens)
@@ -990,6 +1006,29 @@ class _DraftEngine:
         return _PreparedDraft(continuation, work, starts, np.asarray(source_indices, np.int32))
 
     def _run_split_steps(self, selected: list[DraftSelection], work: ModelWorkerBatch) -> None:
+        """Run a Draft cohort behind an outcome fence."""
+        state_keys = {}
+        for request_key, state, *_rest in selected:
+            state_keys.setdefault(id(state), (state, request_key))
+        tracked = tuple(state_keys.values())
+        with self.condition:
+            for state, _request_key in tracked:
+                state.inflight_cohorts += 1
+        try:
+            self._run_split_steps_impl(selected, work)
+        finally:
+            deferred = []
+            with self.condition:
+                for state, request_key in tracked:
+                    state.inflight_cohorts -= 1
+                    if state.inflight_cohorts == 0 and state.deferred_outcome is not None:
+                        deferred.append((state, request_key, state.deferred_outcome))
+                        state.deferred_outcome = None
+            for state, request_key, outcome in deferred:
+                if self.requests.get(request_key) is state:
+                    self.commit(request_key, *outcome)
+
+    def _run_split_steps_impl(self, selected: list[DraftSelection], work: ModelWorkerBatch) -> None:
         """Queue at most one continuation while collecting/publishing the current step.
 
         Retiring rows are compacted with a small device gather before the next
