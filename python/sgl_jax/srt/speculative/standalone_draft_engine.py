@@ -1035,6 +1035,9 @@ class _DraftEngine:
         model dispatch. Stable rows reuse page metadata until a page boundary.
         Already submitted work keeps its KV until drained, including failures.
         """
+        if os.getenv("SGLANG_SSD_FULL_FUTURE", "0") == "1":
+            self._run_split_steps_full_future(selected, work)
+            return
         started = time.perf_counter()
         # Gap from the previous cohort's final collect to this cohort's first
         # submit: the full-scheduling restart the continuation pipeline cannot
@@ -1164,6 +1167,131 @@ class _DraftEngine:
             selected = following.selected
             work = following.work
             pending, misses, started = next_pending, next_misses, next_started
+
+    def _run_split_steps_full_future(
+        self, selected: list[DraftSelection], work: ModelWorkerBatch
+    ) -> None:
+        """Submit the whole recurrent Draft chain before collecting its futures.
+
+        Outcome fencing keeps branch ownership stable for this deliberately
+        aggressive experiment. The default path remains bounded lookahead so
+        this mode can be measured independently.
+        """
+        started = time.perf_counter()
+        last_collect = getattr(self, "_last_collect_ts", None)
+        if last_collect is not None:
+            self.stats["draft_restarts"] += 1
+            elapsed_us = int((started - last_collect) * 1e6)
+            wait_us = getattr(self, "_wait_for_work_since_collect_us", 0)
+            self.stats["draft_cohort_elapsed_us"] += elapsed_us
+            self.stats["draft_cohort_wait_for_work_us"] += wait_us
+            self.stats["draft_cohort_non_wait_us"] += max(0, elapsed_us - wait_us)
+            self._wait_for_work_since_collect_us = 0
+            if work.forward_mode.is_decode():
+                self.stats["draft_restart_decode"] += 1
+            else:
+                self.stats["draft_restart_extend"] += 1
+
+        self.producer_phase = "forward"
+        pending, misses = _predict_step_async(self.draft, work)
+        entries = [[selected, work, pending, misses, started, None]]
+        submitted = [pending]
+        following = None
+        try:
+            for depth in range(self.draft_tokens):
+                with jax.profiler.TraceAnnotation("standalone/ssd/draft/prepare_next", step=depth):
+                    following = self._prepare_next_decode(selected, work)
+                    if following is None:
+                        break
+                    with self.condition:
+                        valid = not self.stopping and all(
+                            self.requests.get(key) is state
+                            and node in state.nodes()
+                            and position - 1 == len(node.stream.committed) + node.stream.ahead
+                            for key, state, node, _end, position in following.selected
+                        )
+                    if not valid:
+                        following.cancel(self.draft_kv)
+                        following = None
+                        self.stats["draft_prepared_discarded"] += 1
+                        break
+
+                    handoff = entries[-1][2]
+                    compacted = len(following.selected) != len(selected)
+                    resized = len(work.seq_lens) != len(following.work.seq_lens)
+                    if compacted or resized:
+                        with jax.profiler.TraceAnnotation(
+                            "standalone/ssd/draft/compact_cohort"
+                            if compacted
+                            else "standalone/ssd/draft/resize_token_handoff"
+                        ):
+                            source = following.source_indices
+                            destination_size = len(following.work.seq_lens)
+                            contiguous = (
+                                len(source) == destination_size
+                                and len(source) > 0
+                                and jax.default_backend() == "tpu"
+                                and np.all(np.diff(source) == 1)
+                                and isinstance(handoff, jax.Array)
+                                and int(source[-1]) < handoff.shape[0]
+                            )
+                            if contiguous:
+                                sharding = jax.typeof(handoff).sharding
+                                handoff = handoff.at[int(source[0]) : int(source[-1]) + 1].get(
+                                    out_sharding=sharding
+                                )
+                                self.stats["draft_handoff_slices"] += 1
+                            else:
+                                handoff = _gather_draft_ranked(
+                                    handoff, _pad(source, destination_size, -1)
+                                )
+                        self.stats[
+                            "draft_cohort_compactions" if compacted else "draft_handoff_repaddings"
+                        ] += 1
+
+                    next_started = time.perf_counter()
+                    next_pending, next_misses = _predict_step_async(
+                        self.draft, following.work, handoff
+                    )
+                    submitted.append(next_pending)
+                    for node in following.nodes:
+                        node.processed.append(0)
+                    entries[-1][5] = following
+                    entries.append(
+                        [
+                            following.selected,
+                            following.work,
+                            next_pending,
+                            next_misses,
+                            next_started,
+                            None,
+                        ]
+                    )
+                    self.stats["draft_step_handoffs"] += 1
+                    selected, work = following.selected, following.work
+                    following = None
+        except Exception:
+            if following is not None:
+                following.cancel(self.draft_kv)
+            for future in submitted:
+                jax.block_until_ready(future)
+            raise
+
+        try:
+            for entry in entries:
+                current, _work, future, step_misses, step_started, next_cohort = entry
+                with jax.profiler.TraceAnnotation("standalone/ssd/draft/collect_step"):
+                    self.producer_phase = "collect"
+                    predictions = np.asarray(jax.device_get(future))
+                    if next_cohort is not None:
+                        for node, source in zip(next_cohort.nodes, next_cohort.source_indices):
+                            node.processed[-1] = int(predictions[source, 0])
+                self._accept_step(current, predictions, step_misses, step_started)
+        except Exception:
+            for entry in entries:
+                jax.block_until_ready(entry[2])
+            raise
+        self._last_collect_ts = time.perf_counter()
 
     def _produce(self) -> None:
         owned: set[DraftNode] = set()
