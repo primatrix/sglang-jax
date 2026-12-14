@@ -145,6 +145,22 @@ def test_pending_hit_retains_inflight_identity_but_miss_retires_old_node():
     assert branch not in request.nodes()
 
 
+def test_inflight_branch_promotion_retains_old_nodes_until_collect():
+    request = make_ssd_request()
+    old = request.active
+    branch = request.branches[1, 112]
+    request.pending_outcome = (1, 112)
+
+    assert request.commit([11, 112], preserve_inflight=True) == "branch_pending_hits"
+    assert request.active is branch
+    assert not request.branches
+    assert old in request.retained_nodes
+    assert branch not in request.retained_nodes
+
+    request.retained_nodes.clear()
+    assert old not in request.retained_nodes
+
+
 def test_changed_window_and_truncated_output_cannot_select_wrong_branch():
     request = make_ssd_request()
     old = request.branches[2, 113]

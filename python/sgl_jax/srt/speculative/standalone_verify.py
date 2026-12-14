@@ -13,6 +13,7 @@ from jax.sharding import PartitionSpec as P
 
 from sgl_jax.srt.layers.attention.flashattention_backend import FlashAttention
 from sgl_jax.srt.layers.attention.native_backend import NativeAttention
+from sgl_jax.srt.speculative import standalone_timing as timing
 from sgl_jax.srt.speculative.draft_extend_fused import (
     _make_forward_batch,
     _prepare_device_array,
@@ -178,7 +179,11 @@ def predict_fused_verify(worker, batch, logits_metadata, packed_inputs=None):
     runner = worker.model_runner
     if not hasattr(worker, "_ssd_target_step"):
         worker._ssd_target_step = _build_standalone_target_step()
-    with jax.set_mesh(worker.mesh), _count_pjit_cpp_cache_miss() as count:
+    with (
+        jax.set_mesh(worker.mesh),
+        _count_pjit_cpp_cache_miss() as count,
+        timing.span("target.jit_dispatch"),
+    ):
         predictions, updates = worker._ssd_target_step(
             runner._model_def,
             runner._model_state_def,
@@ -188,6 +193,8 @@ def predict_fused_verify(worker, batch, logits_metadata, packed_inputs=None):
             logits_metadata,
             packed_inputs,
         )
-    runner.memory_pools.replace_all(updates)
-    predictions.copy_to_host_async()
+    with timing.span("target.install_kv"):
+        runner.memory_pools.replace_all(updates)
+    with timing.span("target.prefetch_predictions"):
+        predictions.copy_to_host_async()
     return predictions, count()

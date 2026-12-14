@@ -24,6 +24,7 @@ from sgl_jax.srt.hf_transformers_utils import get_tokenizer
 from sgl_jax.srt.managers.schedule_batch import ModelWorkerBatch
 from sgl_jax.srt.managers.tp_worker import ModelWorker
 from sgl_jax.srt.model_executor.forward_batch_info import CaptureHiddenMode, ForwardMode
+from sgl_jax.srt.speculative import standalone_timing as timing
 from sgl_jax.srt.speculative.standalone_draft_kv import DraftKV
 from sgl_jax.srt.speculative.standalone_draft_state import (
     DraftNode,
@@ -191,11 +192,12 @@ def _predict_async(worker, batch, top_k=1, *, cache_metadata=False):
         from sgl_jax.srt.speculative.standalone_verify import prepare_cached_verify
 
         fused = top_k == 1 and os.getenv("SGLANG_SSD_FUSED_VERIFY", "0") == "1"
-        batch, options = prepare_cached_verify(
-            worker,
-            batch,
-            packed=fused and os.getenv("SGLANG_SSD_PACKED_VERIFY", "0") == "1",
-        )
+        with timing.span("target.prepare_metadata"):
+            batch, options = prepare_cached_verify(
+                worker,
+                batch,
+                packed=fused and os.getenv("SGLANG_SSD_PACKED_VERIFY", "0") == "1",
+            )
         if options and fused:
             from sgl_jax.srt.speculative.standalone_verify import predict_fused_verify
 
@@ -214,8 +216,12 @@ def _predict_async(worker, batch, top_k=1, *, cache_metadata=False):
 
 
 def _predict(worker, batch, top_k=1, *, cache_metadata=False):
-    ids, misses = _predict_async(worker, batch, top_k, cache_metadata=cache_metadata)
-    with jax.profiler.TraceAnnotation("standalone/host/collect_predictions"):
+    with timing.span("model.submit", batch_id=batch.bid):
+        ids, misses = _predict_async(worker, batch, top_k, cache_metadata=cache_metadata)
+    with (
+        jax.profiler.TraceAnnotation("standalone/host/collect_predictions"),
+        timing.span("model.collect", batch_id=batch.bid),
+    ):
         return np.asarray(jax.device_get(ids)), misses
 
 
@@ -338,7 +344,11 @@ def _predict_step_async(worker, batch, previous_ranked=None):
         worker._ssd_step = _build_standalone_draft_step(
             lambda logits: _draft_topk(logits, worker.mesh, 2)
         )
-    with jax.set_mesh(worker.mesh), _count_pjit_cpp_cache_miss() as count:
+    with (
+        jax.set_mesh(worker.mesh),
+        _count_pjit_cpp_cache_miss() as count,
+        timing.span("draft.jit_dispatch"),
+    ):
         ranked, updates, next_decode = worker._ssd_step(
             runner._model_def,
             runner._model_state_def,
@@ -676,14 +686,19 @@ class _DraftEngine:
             state = self.requests.get(request_key)
             if state is None or state.round_id != round_id:
                 return
+            if timing.enabled():
+                timing.event("draft.plan_received", **timing.identity(request_key, round_id))
             state.plan(list(candidates))
             # Target supplied the window, but a still-repairing active path must
             # claim the forward budget before branches expand off it. A later
             # producer pass creates the branches once the active is complete.
-            if state.active_ready_for_branches():
+            if self._ready_for_branch_cohort(state):
                 self.stats["branches_created"] += state.prepare_branches(self.capacity)
             else:
                 self.stats["branch_expansion_deferred"] += 1
+                self.stats["branches_prefetched"] += state.prepare_branches(
+                    self.capacity, defer_execution=True
+                )
             self.condition.notify_all()
 
     @partial(jax.profiler.annotate_function, name="standalone/ssd/draft/receive_plan_batch")
@@ -740,6 +755,13 @@ class _DraftEngine:
         finished: bool = False,
         next_candidate_count: int | None = None,
     ) -> None:
+        if timing.enabled():
+            timing.event(
+                "draft.outcome_enter",
+                **timing.identity(request_key, round_id),
+                accepted_length=accepted_length,
+                bonus=recovery_token,
+            )
         publication = None
         with self.condition:
             state = self.requests.get(request_key)
@@ -749,7 +771,16 @@ class _DraftEngine:
                 self.stats["stale_outcomes"] += 1
                 return
             tokens = tuple(int(token) for token in tokens)
-            if self.mode == "ssd" and state.inflight_cohorts:
+            if accepted_length is not None and recovery_token is not None:
+                state.pending_outcome = (accepted_length, recovery_token)
+            direct_branch = (
+                self.mode == "ssd"
+                and state.inflight_cohorts
+                and not finished
+                and state.pending_outcome is not None
+                and state.pending_outcome in state.branches
+            )
+            if self.mode == "ssd" and state.inflight_cohorts and not direct_branch:
                 # Do not clear branches or replace the active node while the
                 # producer still owns device futures from this request.
                 # The split-step wrapper flushes this record after collection.
@@ -762,10 +793,10 @@ class _DraftEngine:
                     next_candidate_count,
                 )
                 self.stats["outcomes_fenced"] += 1
+                if timing.enabled():
+                    timing.event("draft.outcome_deferred", **timing.identity(request_key, round_id))
                 self.condition.notify_all()
                 return
-            if accepted_length is not None and recovery_token is not None:
-                state.pending_outcome = (accepted_length, recovery_token)
             tokens = list(tokens)
             if self.mode == "serial":
                 accepted = state.pending_outcome[0] if state.pending_outcome is not None else 0
@@ -784,8 +815,18 @@ class _DraftEngine:
             if finished:
                 del self.requests[request_key]
             else:
-                status = state.commit(tokens)
+                status = state.commit(tokens, preserve_inflight=bool(direct_branch))
                 self.stats[status] += 1
+                if timing.enabled():
+                    timing.event(
+                        "draft.promote",
+                        **timing.identity(request_key, round_id),
+                        status=status,
+                        node=id(state.active),
+                        available=state.active.stream.ahead,
+                        accepted_length=accepted_length,
+                        bonus=recovery_token,
+                    )
                 state.round_id += 1
                 candidate_count = (
                     len(state.active.stream.candidates)
@@ -911,7 +952,7 @@ class _DraftEngine:
     def _live_nodes(self) -> set[DraftNode]:
         live: set[DraftNode] = set()
         for state in self.requests.values():
-            for node in state.nodes():
+            for node in state.all_nodes():
                 ancestor: DraftNode | None = node
                 while ancestor is not None and ancestor not in live:
                     live.add(ancestor)
@@ -919,6 +960,8 @@ class _DraftEngine:
         return live
 
     def _candidate_limit(self, state: DraftRequest, node: DraftNode) -> int:
+        if node.prefetched:
+            return 0
         # A branch already knows its recovery/bonus token: three forwards
         # produce the next three candidates. Only the active path needs an
         # extra prediction to construct its all-accepted outcome branch.
@@ -929,6 +972,29 @@ class _DraftEngine:
             if lengths is None or window in lengths:
                 limit = max(limit, window + 1)
         return min(self.capacity, limit)
+
+    def _ready_for_branch_cohort(self, state: DraftRequest) -> bool:
+        """Finish the bonus seed before starting a partial outcome cohort.
+
+        A promoted branch has three candidates but no prediction after d3.
+        Mixing that one seed forward with branches 0/1/2 locks those branches
+        into the continuation pipeline, excluding branch 3 until they drain.
+        Give the seed its own forward, then schedule all four branches together.
+        Do not wait when the all-accepted branch is disabled or unreachable.
+        """
+        if not state.active_ready_for_branches():
+            return False
+        node, window = state.active, state.window
+        if window is None or node.failed:
+            return True
+        bonus_position = len(node.stream.committed) + len(window)
+        needs_bonus = (
+            self._candidate_limit(state, node) > len(window)
+            and bonus_position <= self.draft.max_req_len
+            and tuple(islice(node.stream.candidates, len(window))) == window
+            and bonus_position not in node.predictions
+        )
+        return not needs_bonus
 
     def _prepare_next_decode(
         self, selected: Sequence[DraftSelection], previous_work: ModelWorkerBatch | None = None
@@ -957,7 +1023,7 @@ class _DraftEngine:
                 if (
                     not self.stopping
                     and self.requests.get(request_key) is state
-                    and node in state.nodes()
+                    and (node in state.nodes() or node in state.retained_nodes)
                     and end == position
                     and position == len(node.stream.committed) + node.stream.ahead
                     and node.stream.ahead + 1 < limit
@@ -1005,6 +1071,22 @@ class _DraftEngine:
             raise
         return _PreparedDraft(continuation, work, starts, np.asarray(source_indices, np.int32))
 
+    def _timing_rows(self, selected):
+        if not timing.enabled():
+            return []
+        with self.condition:
+            return [
+                dict(
+                    timing.identity(key, state.round_id),
+                    node=id(node),
+                    position=position,
+                    prefix_length=len(node.stream.committed),
+                    branch=next((k for k, v in state.branches.items() if v is node), None),
+                    active=node is state.active,
+                )
+                for key, state, node, _end, position in selected
+            ]
+
     def _run_split_steps(self, selected: list[DraftSelection], work: ModelWorkerBatch) -> None:
         """Run a Draft cohort behind an outcome fence."""
         state_keys = {}
@@ -1024,6 +1106,11 @@ class _DraftEngine:
                     if state.inflight_cohorts == 0 and state.deferred_outcome is not None:
                         deferred.append((state, request_key, state.deferred_outcome))
                         state.deferred_outcome = None
+                    if state.inflight_cohorts == 0:
+                        # Futures from the old logical round are fully
+                        # collected; the normal ownership sweep can release
+                        # the retained KV rows now.
+                        state.retained_nodes.clear()
             for state, request_key, outcome in deferred:
                 if self.requests.get(request_key) is state:
                     self.commit(request_key, *outcome)
@@ -1035,9 +1122,6 @@ class _DraftEngine:
         model dispatch. Stable rows reuse page metadata until a page boundary.
         Already submitted work keeps its KV until drained, including failures.
         """
-        if os.getenv("SGLANG_SSD_FULL_FUTURE", "0") == "1":
-            self._run_split_steps_full_future(selected, work)
-            return
         started = time.perf_counter()
         # Gap from the previous cohort's final collect to this cohort's first
         # submit: the full-scheduling restart the continuation pipeline cannot
@@ -1057,7 +1141,9 @@ class _DraftEngine:
             else:
                 self.stats["draft_restart_extend"] += 1
         self.producer_phase = "forward"
-        pending, misses = _predict_step_async(self.draft, work)
+        timing_rows = self._timing_rows(selected)
+        with timing.span("draft.submit", rows=timing_rows):
+            pending, misses = _predict_step_async(self.draft, work)
         for depth in range(self.draft_tokens + 1):
             following = None
             next_pending = None
@@ -1072,7 +1158,7 @@ class _DraftEngine:
                             with self.condition:
                                 valid = not self.stopping and all(
                                     self.requests.get(key) is state
-                                    and node in state.nodes()
+                                    and (node in state.nodes() or node in state.retained_nodes)
                                     and position - 1
                                     == len(node.stream.committed) + node.stream.ahead
                                     for key, state, node, _end, position in following.selected
@@ -1107,12 +1193,7 @@ class _DraftEngine:
                                         and jax.default_backend() == "tpu"
                                         and np.all(np.diff(source) == 1)
                                         and isinstance(pending, jax.Array)
-                                        and int(source[-1])
-                                        < (
-                                            pending.shape[0]
-                                            if hasattr(pending, "shape")
-                                            else np.asarray(pending[1]).shape[0]
-                                        )
+                                        and int(source[-1]) < pending.shape[0]
                                     )
                                     if contiguous:
                                         sharding = jax.typeof(pending).sharding
@@ -1130,9 +1211,11 @@ class _DraftEngine:
                                         else "draft_handoff_repaddings"
                                     )
                                 ] += 1
-                            next_pending, next_misses = _predict_step_async(
-                                self.draft, following.work, handoff
-                            )
+                            next_timing_rows = self._timing_rows(following.selected)
+                            with timing.span("draft.submit", rows=next_timing_rows):
+                                next_pending, next_misses = _predict_step_async(
+                                    self.draft, following.work, handoff
+                                )
                             for node in following.nodes:
                                 # Claim the reserved slot, then fill its input ID
                                 # immediately after collecting the preceding step.
@@ -1143,7 +1226,8 @@ class _DraftEngine:
                         "standalone/ssd/draft/collect_step", step=depth
                     ):
                         self.producer_phase = "collect"
-                        predictions = np.asarray(jax.device_get(pending))
+                        with timing.span("draft.collect", rows=timing_rows):
+                            predictions = np.asarray(jax.device_get(pending))
                         if next_pending is not None:
                             assert following is not None
                             for node, source in zip(following.nodes, following.source_indices):
@@ -1164,140 +1248,20 @@ class _DraftEngine:
                 self._last_collect_ts = time.perf_counter()
                 return
             assert following is not None
+            timing_rows = next_timing_rows
             selected = following.selected
             work = following.work
             pending, misses, started = next_pending, next_misses, next_started
-
-    def _run_split_steps_full_future(
-        self, selected: list[DraftSelection], work: ModelWorkerBatch
-    ) -> None:
-        """Submit the whole recurrent Draft chain before collecting its futures.
-
-        Outcome fencing keeps branch ownership stable for this deliberately
-        aggressive experiment. The default path remains bounded lookahead so
-        this mode can be measured independently.
-        """
-        started = time.perf_counter()
-        last_collect = getattr(self, "_last_collect_ts", None)
-        if last_collect is not None:
-            self.stats["draft_restarts"] += 1
-            elapsed_us = int((started - last_collect) * 1e6)
-            wait_us = getattr(self, "_wait_for_work_since_collect_us", 0)
-            self.stats["draft_cohort_elapsed_us"] += elapsed_us
-            self.stats["draft_cohort_wait_for_work_us"] += wait_us
-            self.stats["draft_cohort_non_wait_us"] += max(0, elapsed_us - wait_us)
-            self._wait_for_work_since_collect_us = 0
-            if work.forward_mode.is_decode():
-                self.stats["draft_restart_decode"] += 1
-            else:
-                self.stats["draft_restart_extend"] += 1
-
-        self.producer_phase = "forward"
-        pending, misses = _predict_step_async(self.draft, work)
-        entries = [[selected, work, pending, misses, started, None]]
-        submitted = [pending]
-        following = None
-        try:
-            for depth in range(self.draft_tokens):
-                with jax.profiler.TraceAnnotation("standalone/ssd/draft/prepare_next", step=depth):
-                    following = self._prepare_next_decode(selected, work)
-                    if following is None:
-                        break
-                    with self.condition:
-                        valid = not self.stopping and all(
-                            self.requests.get(key) is state
-                            and node in state.nodes()
-                            and position - 1 == len(node.stream.committed) + node.stream.ahead
-                            for key, state, node, _end, position in following.selected
-                        )
-                    if not valid:
-                        following.cancel(self.draft_kv)
-                        following = None
-                        self.stats["draft_prepared_discarded"] += 1
-                        break
-
-                    handoff = entries[-1][2]
-                    compacted = len(following.selected) != len(selected)
-                    resized = len(work.seq_lens) != len(following.work.seq_lens)
-                    if compacted or resized:
-                        with jax.profiler.TraceAnnotation(
-                            "standalone/ssd/draft/compact_cohort"
-                            if compacted
-                            else "standalone/ssd/draft/resize_token_handoff"
-                        ):
-                            source = following.source_indices
-                            destination_size = len(following.work.seq_lens)
-                            contiguous = (
-                                len(source) == destination_size
-                                and len(source) > 0
-                                and jax.default_backend() == "tpu"
-                                and np.all(np.diff(source) == 1)
-                                and isinstance(handoff, jax.Array)
-                                and int(source[-1]) < handoff.shape[0]
-                            )
-                            if contiguous:
-                                sharding = jax.typeof(handoff).sharding
-                                handoff = handoff.at[int(source[0]) : int(source[-1]) + 1].get(
-                                    out_sharding=sharding
-                                )
-                                self.stats["draft_handoff_slices"] += 1
-                            else:
-                                handoff = _gather_draft_ranked(
-                                    handoff, _pad(source, destination_size, -1)
-                                )
-                        self.stats[
-                            "draft_cohort_compactions" if compacted else "draft_handoff_repaddings"
-                        ] += 1
-
-                    next_started = time.perf_counter()
-                    next_pending, next_misses = _predict_step_async(
-                        self.draft, following.work, handoff
-                    )
-                    submitted.append(next_pending)
-                    for node in following.nodes:
-                        node.processed.append(0)
-                    entries[-1][5] = following
-                    entries.append(
-                        [
-                            following.selected,
-                            following.work,
-                            next_pending,
-                            next_misses,
-                            next_started,
-                            None,
-                        ]
-                    )
-                    self.stats["draft_step_handoffs"] += 1
-                    selected, work = following.selected, following.work
-                    following = None
-        except Exception:
-            if following is not None:
-                following.cancel(self.draft_kv)
-            for future in submitted:
-                jax.block_until_ready(future)
-            raise
-
-        try:
-            for entry in entries:
-                current, _work, future, step_misses, step_started, next_cohort = entry
-                with jax.profiler.TraceAnnotation("standalone/ssd/draft/collect_step"):
-                    self.producer_phase = "collect"
-                    predictions = np.asarray(jax.device_get(future))
-                    if next_cohort is not None:
-                        for node, source in zip(next_cohort.nodes, next_cohort.source_indices):
-                            node.processed[-1] = int(predictions[source, 0])
-                self._accept_step(current, predictions, step_misses, step_started)
-        except Exception:
-            for entry in entries:
-                jax.block_until_ready(entry[2])
-            raise
-        self._last_collect_ts = time.perf_counter()
 
     def _produce(self) -> None:
         owned: set[DraftNode] = set()
         prepared: _PreparedDraft | None = None
         while True:
-            with jax.profiler.TraceAnnotation("standalone/ssd/draft/schedule"), self.condition:
+            with (
+                jax.profiler.TraceAnnotation("standalone/ssd/draft/schedule"),
+                timing.span("draft.schedule"),
+                self.condition,
+            ):
                 if self.stopping:
                     if prepared is not None:
                         prepared.cancel(self.draft_kv)
@@ -1309,10 +1273,13 @@ class _DraftEngine:
                         state.plan(list(islice(active.stream.candidates, self.draft_tokens)))
                     # Expand branches only once the active path owns its planned
                     # window, so a repairing active keeps first claim on budget.
-                    if state.active_ready_for_branches():
+                    if self._ready_for_branch_cohort(state):
                         self.stats["branches_created"] += state.prepare_branches(self.capacity)
                     elif state.window is not None:
                         self.stats["branch_expansion_deferred"] += 1
+                        self.stats["branches_prefetched"] += state.prepare_branches(
+                            self.capacity, defer_execution=True
+                        )
                 live = self._live_nodes()
                 # Cancel before reclaiming any row referenced by the reservation.
                 if prepared is not None and any(node not in live for node in prepared.nodes):
@@ -1332,7 +1299,7 @@ class _DraftEngine:
                 inputs: list[list[int]] = []
                 budget = self.draft_token_limit
                 request_nodes = [
-                    (key, state, state.nodes()) for key, state in self.requests.items()
+                    (key, state, state.schedulable_nodes()) for key, state in self.requests.items()
                 ]
                 # Give every request a main-path row before spending rows on branches.
                 for depth in range(max((len(nodes) for _, _, nodes in request_nodes), default=0)):
@@ -1386,7 +1353,10 @@ class _DraftEngine:
                     self.stats["draft_prepared_discarded"] += 1
                 if not selected:
                     self.producer_phase = "idle"
-                    with jax.profiler.TraceAnnotation("standalone/ssd/draft/wait_for_work"):
+                    with (
+                        jax.profiler.TraceAnnotation("standalone/ssd/draft/wait_for_work"),
+                        timing.span("draft.wait_for_work"),
+                    ):
                         wait_started = time.perf_counter()
                         self.condition.wait()
                         wait_us = int((time.perf_counter() - wait_started) * 1e6)
@@ -1400,9 +1370,15 @@ class _DraftEngine:
             nodes = [item[2] for item in selected]
             starts = np.array([len(node.processed) for node in nodes], dtype=np.int32)
             try:
-                with jax.profiler.TraceAnnotation("standalone/ssd/draft/prepare_batch"):
+                with (
+                    jax.profiler.TraceAnnotation("standalone/ssd/draft/prepare_batch"),
+                    timing.span("draft.prepare_batch"),
+                ):
                     copies = getattr(self, "pending_page_copies", [])
-                    with jax.profiler.TraceAnnotation("standalone/ssd/draft/copy_kv"):
+                    with (
+                        jax.profiler.TraceAnnotation("standalone/ssd/draft/copy_kv"),
+                        timing.span("draft.copy_kv"),
+                    ):
                         if copies:
                             from sgl_jax.srt.speculative.draft_extend_fused import (
                                 _count_pjit_cpp_cache_miss,
@@ -1522,6 +1498,11 @@ class _DraftEngine:
                             self.stats["draft_published"] += 1
                         else:
                             self.stats["draft_discarded"] += 1
+                    if node in state.retained_nodes:
+                        # This future belongs to the previous logical round.
+                        # Its KV/result must be drained, but it cannot publish
+                        # candidates under the new Target round.
+                        continue
                     if node not in state.nodes():
                         self.stats["draft_discarded"] += 1
                         if not state.rebase_inflight(node):

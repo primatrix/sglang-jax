@@ -1326,7 +1326,7 @@ def test_mixed_batch_drops_completed_branch_before_main_bonus_step(monkeypatch):
     state.branches[0, 99] = branch
     state.plan([11, 12, 13])
     state.branches[0, 99] = branch
-    monkeypatch.setattr(state, "prepare_branches", lambda capacity: 0)
+    monkeypatch.setattr(state, "prepare_branches", lambda capacity, **kwargs: 0)
     batches = []
     collected = []
 
@@ -1978,12 +1978,22 @@ def test_active_repair_interrupts_unrelated_branch_continuations():
 
 
 @pytest.mark.parametrize("accepted,correction", [(0, 99), (1, 99), (2, 99), (3, 99)])
-def test_missed_outcome_recomputes_from_actual_prefix(monkeypatch, accepted, correction):
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_unready_outcome_generates_from_actual_prefix(monkeypatch, accepted, correction, prefetch):
     worker = bare_worker()
     state = worker.requests["r"]
-    # No outcome branches are ready. The real correction must enter the model.
+    if prefetch:
+        for position, token in enumerate([11, 12, 13], 1):
+            state.active.stream.publish(0, position, token)
+            state.active.predictions[position] = (token, correction)
+        worker.plan("r", 0, [11, 12, 13])
+        assert len(state.branches) == 3
+        assert not any(branch.req_pool_idx is not None for branch in state.branches.values())
+    # A branch description may exist, but no branch has run its model yet.
     outcome = [11, 12, 13][:accepted] + [correction]
     worker.commit("r", 0, outcome, accepted, correction)
+    assert not state.active.prefetched
+    assert state.active in state.schedulable_nodes()
     seen_inputs = []
     published = []
     ready = threading.Event()
@@ -2075,6 +2085,71 @@ def test_plan_defers_branch_expansion_until_active_repaired():
     assert worker.stats["branch_expansion_deferred"] == 1
     assert worker.stats["branches_created"] > 0
     assert state.branches
+
+
+@pytest.mark.parametrize("page_size", [1, 4])
+def test_promoted_window_seeds_bonus_then_batches_all_four_branches(monkeypatch, page_size):
+    worker = bare_worker()
+    worker.use_split_steps = True
+    worker.draft_pool, worker.draft_allocator, worker.draft_kv = memory(page_size)
+    worker.draft.get_memory_pool = lambda: (worker.draft_pool, worker.draft_allocator)
+    state = worker.requests["r"]
+    node = state.active
+    # A promoted branch has d1/d2/d3 and their rankings, but no d4 prediction.
+    assert worker.draft_kv.initialize(node)
+    assert worker.draft_kv.allocate([node], [[10, 11, 12]]) is not None
+    for position, token in enumerate([11, 12, 13], 1):
+        node.stream.publish(0, position, token)
+        node.predictions[position] = (token, token + 100)
+    worker.plan("r", 0, [11, 12, 13])
+    assert set(key[0] for key in state.branches) == {0, 1, 2}
+    assert all(node.prefetched for node in state.branches.values())
+    batches = []
+
+    def predict(draft, batch, previous=None):
+        batches.append(tuple(batch.req_pool_indices[: batch.real_bs]))
+        if previous is None:
+            ends = (
+                np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+                if batch.extend_seq_lens is not None
+                else np.arange(batch.real_bs)
+            )
+            tokens = batch.input_ids[ends] + 1
+        else:
+            tokens = previous[:, 0] + 1
+        return np.stack([tokens, tokens + 100], axis=1), 0
+
+    monkeypatch.setattr(module, "_predict_step_async", predict)
+    worker.producer = threading.Thread(target=worker._produce)
+    worker.producer.start()
+    try:
+        with worker.condition:
+            assert worker.condition.wait_for(
+                lambda: len(state.branches) == 4
+                and all(branch.stream.ahead == 3 for branch in state.branches.values()),
+                timeout=5,
+            )
+            branch_rows = tuple(branch.req_pool_idx for branch in state.branches.values())
+            assert batches == [(node.req_pool_idx,), *[branch_rows] * 3]
+            for (_accepted, bonus), branch in state.branches.items():
+                assert list(branch.stream.candidates) == [bonus + 1, bonus + 2, bonus + 3]
+    finally:
+        worker.close()
+    assert not worker.draft_kv.references
+    assert worker.draft_allocator.available_size() == 512
+
+
+def test_branch_cohort_does_not_wait_for_disabled_or_unreachable_bonus():
+    worker = bare_worker()
+    state = worker.requests["r"]
+    state.active.stream.candidates.extend([11, 12, 13])
+    state.plan([11, 12, 13])
+    assert not worker._ready_for_branch_cohort(state)
+    state.branch_accept_lengths = (0, 1, 2)
+    assert worker._ready_for_branch_cohort(state)
+    state.branch_accept_lengths = None
+    worker.draft.max_req_len = 3
+    assert worker._ready_for_branch_cohort(state)
 
 
 def test_commit_times_active_repair_until_candidate_ready():

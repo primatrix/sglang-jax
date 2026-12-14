@@ -49,6 +49,8 @@ class DraftNode:
     predictions: dict[int, tuple[int, ...]] = field(default_factory=dict)
     failed: bool = False
     external_candidates: bool = False
+    # Prefix-only branch, waiting for the complete cohort before scheduling.
+    prefetched: bool = False
 
 
 @dataclass
@@ -73,6 +75,10 @@ class DraftRequest:
         | None
     ) = None
     inflight_cohorts: int = 0
+    # Nodes from the previous logical round whose device futures are still
+    # being drained.  They must remain KV-live, but they must not be selected
+    # for a new host scheduled forward or publish candidates for the new round.
+    retained_nodes: set[DraftNode] = field(default_factory=set)
     branch_accept_lengths: tuple[int, ...] | None = None
     # Wall-clock set when a Target outcome leaves the active path without a
     # ready candidate, cleared once the repaired active produces one. Owned by
@@ -98,13 +104,13 @@ class DraftRequest:
             return True
         return self.active.stream.ahead >= len(self.window)
 
-    def prepare_branches(self, capacity: int) -> int:
+    def prepare_branches(self, capacity: int, *, defer_execution: bool = False) -> int:
         """Use top-2 for corrections and top-1 for the all-accepted bonus."""
         if self.window is None or self.active.failed:
             return 0
         created = 0
         prefix = self.active.stream.committed
-        existing = {key[0] for key in self.branches}
+        existing = {accepted: node for (accepted, _), node in self.branches.items()}
         own_candidates = tuple(self.active.stream.candidates)
         for accepted in range(len(self.window) + 1):
             if own_candidates[:accepted] != self.window[:accepted]:
@@ -115,6 +121,8 @@ class DraftRequest:
             ):
                 continue
             if accepted in existing:
+                if not defer_execution:
+                    existing[accepted].prefetched = False
                 continue
             ranked = self.active.predictions.get(len(prefix) + accepted, ())
             excluded = self.window[accepted] if accepted < len(self.window) else None
@@ -125,19 +133,23 @@ class DraftRequest:
             self.branches[key] = DraftNode(
                 DraftStream([*prefix, *self.window[:accepted], bonus], capacity),
                 source=self.active,
+                prefetched=defer_execution,
             )
             created += 1
         return created
 
-    def commit(self, tokens: list[int]) -> str:
+    def commit(self, tokens: list[int], preserve_inflight: bool = False) -> str:
         """Select a matching outcome without mutating an in-flight node."""
         if not tokens:
             return "empty_commits"
+        old_nodes = tuple(self.nodes())
         prefix = self.active.stream.committed + tokens
         branch = self.branches.get(self.pending_outcome)
         status = "branch_misses"
         if branch is not None and not branch.failed and branch.stream.committed == prefix:
             self.active = branch
+            # An actual outcome no longer waits for the other possible branches.
+            branch.prefetched = False
             status = "branch_ready_hits" if branch.stream.ahead else "branch_pending_hits"
         else:
             old = self.active
@@ -156,12 +168,25 @@ class DraftRequest:
                 }
                 status = "continuation_hits"
         self.branches.clear()
+        if preserve_inflight:
+            # The selected branch becomes the new active path immediately.
+            # Every other old node may still be the producer's source for an
+            # outstanding device future, so keep it alive until the cohort
+            # wrapper drains those futures.
+            self.retained_nodes.update(node for node in old_nodes if node is not self.active)
         self.window = None
         self.pending_outcome = None
         return status
 
     def nodes(self) -> list[DraftNode]:
         return [self.active, *self.branches.values()]
+
+    def schedulable_nodes(self) -> list[DraftNode]:
+        return [node for node in self.nodes() if not node.prefetched]
+
+    def all_nodes(self) -> list[DraftNode]:
+        """Return all current nodes plus rows retained for in-flight futures."""
+        return [*self.nodes(), *self.retained_nodes]
 
     def rebase_inflight(self, node: DraftNode) -> bool:
         """Retain a completed ancestor's suffix only after exact prefix validation."""

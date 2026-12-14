@@ -18,6 +18,7 @@ import jax
 import numpy as np
 
 from sgl_jax.srt.managers.schedule_batch import Req, ScheduleBatch, acc_global_bid
+from sgl_jax.srt.speculative import standalone_timing as timing
 from sgl_jax.srt.speculative.standalone_draft_engine import (
     _allocate,
     _predict,
@@ -254,6 +255,14 @@ class StandaloneWorker:
                     self.stopping = True
                     self.condition.notify_all()
                 return
+            if timing.enabled() and isinstance(event, (CandidateMessage, BranchCandidateMessage)):
+                timing.event(
+                    "target.receive",
+                    **timing.identity(event.key, event.round_id),
+                    message=type(event).__name__,
+                    count=len(event.candidates),
+                    outcome_tokens=getattr(event, "outcome_tokens", ()),
+                )
             with jax.profiler.TraceAnnotation("standalone/ssd/target/apply_event"), self.condition:
                 if isinstance(event, BranchCandidateMessage):
                     state = self.requests.get(event.key.rid)
@@ -361,6 +370,13 @@ class StandaloneWorker:
                 state.pending_outcome = None
                 state.outcome_sent_round = None
         if command is not None:
+            if timing.enabled():
+                timing.event(
+                    "target.outcome_send",
+                    **timing.identity(command.key, command.round_id),
+                    accepted_length=command.accepted_length,
+                    bonus=command.recovery_token,
+                )
             self.transport.send(command)
 
     @partial(jax.profiler.annotate_function, name="standalone/target/discard_request")
@@ -462,7 +478,19 @@ class StandaloneWorker:
         if not reqs or len(reqs) > self.max_width or any(not self.eligible(req) for req in reqs):
             return None
         require_neural = self.mode == "ssd" and len(reqs) <= SSD_NEURAL_WAIT_MAX_BATCH_SIZE
-        with jax.profiler.TraceAnnotation("standalone/ssd/target/select_candidates"):
+        timing_rows = []
+        if timing.enabled():
+            with self.condition:
+                timing_rows = [
+                    timing.identity(self.requests[r.rid].key, self.requests[r.rid].round_id)
+                    for r in reqs
+                    if r.rid in self.requests
+                ]
+            timing.event("target.round_start", rows=timing_rows)
+        with (
+            jax.profiler.TraceAnnotation("standalone/ssd/target/select_candidates"),
+            timing.span("target.select_candidates", rows=timing_rows),
+        ):
             limits = self._candidate_limits(reqs)
             commands = []
             with self.condition:
@@ -489,7 +517,8 @@ class StandaloneWorker:
                         else:
                             self.stats["ssd_active_not_ready_before_verify"] += 1
                 if require_neural:
-                    self._wait_for_ssd_neural(states, limits)
+                    with timing.span("target.wait_candidates", rows=timing_rows):
+                        self._wait_for_ssd_neural(states, limits)
                 waiting = [
                     state
                     for state, limit in zip(states, limits, strict=True)
@@ -517,9 +546,13 @@ class StandaloneWorker:
                     self.stats["target_only_steps"] += 1
                     return None
             if plans:
+                timing.event("target.plan_send", rows=timing_rows)
                 self.transport.send(PlanBatchRequest(tuple(plans)))
 
-        with jax.profiler.TraceAnnotation("standalone/ssd/target/prepare_verify"):
+        with (
+            jax.profiler.TraceAnnotation("standalone/ssd/target/prepare_verify"),
+            timing.span("target.prepare_verify", rows=timing_rows),
+        ):
             widths = np.array([len(ids) + 1 for ids in candidates], dtype=np.int32)
             rows = info.req_pool_indices
             pool, allocator = self.target.get_memory_pool()
@@ -547,11 +580,17 @@ class StandaloneWorker:
                 decode=bool(np.all(widths == 1)),
                 verify_buckets=self.verify_buckets,
             )
-        with jax.profiler.TraceAnnotation("standalone/ssd/target/execute_verify"):
+        with (
+            jax.profiler.TraceAnnotation("standalone/ssd/target/execute_verify"),
+            timing.span("target.execute_verify", rows=timing_rows),
+        ):
             predictions, misses = _predict(self.target, work, cache_metadata=True)
             self.stats["target_compile_misses"] += misses
 
-        with jax.profiler.TraceAnnotation("standalone/ssd/target/accept_predictions"):
+        with (
+            jax.profiler.TraceAnnotation("standalone/ssd/target/accept_predictions"),
+            timing.span("target.accept_predictions", rows=timing_rows),
+        ):
             offset = 0
             outputs, accepted = [], []
             for ids, width in zip(candidates, widths, strict=True):
@@ -614,6 +653,13 @@ class StandaloneWorker:
             self.stats["accepted_candidates"] += min(committed_count, accepted_count)
         if early_command is not None:
             self.stats["ssd_early_outcome_sends"] += 1
+            if timing.enabled():
+                timing.event(
+                    "target.outcome_send",
+                    **timing.identity(early_command.key, early_command.round_id),
+                    accepted_length=early_command.accepted_length,
+                    bonus=early_command.recovery_token,
+                )
             self.transport.send(early_command)
 
     def profile_draft(
@@ -625,6 +671,8 @@ class StandaloneWorker:
         """Wait for the isolated profiler to initialize or finish flushing."""
         if self.mode != "ssd":
             return
+        if output_dir is None:
+            timing.stop()
         ticket = next(self.snapshot_tickets)
         self.transport.send(
             ProfileRequest(ticket, output_dir, host_tracer_level, python_tracer_level)
@@ -638,6 +686,8 @@ class StandaloneWorker:
             error = self.profile_results.pop(ticket)
         if error is not None:
             raise RuntimeError(f"Draft profiler failed:\n{error}")
+        if output_dir is not None:
+            timing.start(output_dir, "target")
 
     def snapshot(self) -> dict[str, Any]:
         ticket = next(self.snapshot_tickets)

@@ -6,6 +6,7 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from sgl_jax.srt.speculative import standalone_timing as timing
 from sgl_jax.srt.speculative.standalone_devices import isolate_draft_devices
 from sgl_jax.srt.speculative.standalone_protocol import (
     BranchCandidateMessage,
@@ -53,6 +54,10 @@ def run_standalone_draft_process(
     ) -> None:
         identity = (key.client_id, key.rid)
         if keys.get(identity) == key:
+            if timing.enabled():
+                timing.event(
+                    "draft.publish", **timing.identity(key, round_id), count=len(candidates)
+                )
             with jax.profiler.TraceAnnotation("standalone/ssd/draft/enqueue_candidates"):
                 events.put(
                     CandidateMessage(
@@ -66,6 +71,13 @@ def run_standalone_draft_process(
 
     def publish_branch(key, round_id, outcome_tokens, candidates):
         if keys.get((key.client_id, key.rid)) == key:
+            if timing.enabled():
+                timing.event(
+                    "draft.publish_branch",
+                    **timing.identity(key, round_id),
+                    count=len(candidates),
+                    outcome_tokens=tuple(outcome_tokens),
+                )
             with jax.profiler.TraceAnnotation("standalone/ssd/draft/enqueue_branch"):
                 events.put(
                     BranchCandidateMessage(key, round_id, tuple(outcome_tokens), tuple(candidates))
@@ -113,6 +125,7 @@ def run_standalone_draft_process(
                         # queued Outcomes otherwise create a false wait bubble.
                         try:
                             if command.output_dir is None:
+                                timing.stop()
                                 jax.profiler.stop_trace()
                             else:
                                 options = jax.profiler.ProfileOptions()
@@ -123,6 +136,7 @@ def run_standalone_draft_process(
                                 jax.profiler.start_trace(
                                     command.output_dir, profiler_options=options
                                 )
+                                timing.start(command.output_dir, "draft")
                         except Exception:
                             events.put(ProfileResult(command.ticket, get_exception_traceback()))
                         else:
