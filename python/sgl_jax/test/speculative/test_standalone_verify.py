@@ -307,7 +307,6 @@ def test_draft_packed_path_dispatches_current_pack(monkeypatch):
     from sgl_jax.srt.speculative import standalone_draft_engine as engine
 
     worker, batch = worker_and_batch()
-    monkeypatch.setenv("SGLANG_SSD_PACKED_DRAFT", "1")
     calls = []
 
     def dispatch(*args):
@@ -338,7 +337,6 @@ def test_packed_draft_continuation_reuses_device_pack_and_refreshes_mapping(monk
         np.array([260], np.int32),
         decode=True,
     )
-    monkeypatch.setenv("SGLANG_SSD_PACKED_DRAFT", "1")
     calls = []
 
     def dispatch(*args):
@@ -441,11 +439,12 @@ def test_prepare_packed_target_direct_matches_worker_batch(rows, starts, inputs)
         np.testing.assert_array_equal(np.asarray(direct_packed), np.asarray(ref_packed))
 
 
-def test_aot_dispatch_target_step_matches_stock_and_skips_recompilation(monkeypatch):
+def test_aot_dispatch_target_step_matches_stock_and_skips_recompilation():
     import jax.numpy as jnp
     from flax import nnx
 
     from sgl_jax.srt.mem_cache.memory_pool import MemoryPools
+    from sgl_jax.srt.speculative.draft_extend_fused import _build_standalone_target_step
     from sgl_jax.srt.speculative.standalone_verify import predict_fused_verify
 
     class TinyTarget(nnx.Module):
@@ -513,6 +512,7 @@ def test_aot_dispatch_target_step_matches_stock_and_skips_recompilation(monkeypa
     aot_worker, aot_batch = make_worker()
     stock_worker, stock_batch = make_worker()
     aot_cache, stock_cache = VerifyMetadataCache(), VerifyMetadataCache()
+    stock_step = _build_standalone_target_step()
 
     for step_idx in range(3):
         if step_idx > 0:
@@ -520,14 +520,22 @@ def test_aot_dispatch_target_step_matches_stock_and_skips_recompilation(monkeypa
             stock_batch.input_ids += 2
         with jax.set_mesh(aot_worker.mesh):
             prepared_a, _, logits_a, packed_a = aot_cache.prepare_packed(aot_worker, aot_batch)
-            monkeypatch.setenv("SGLANG_SSD_AOT_DISPATCH", "1")
             preds_a, misses_a = predict_fused_verify(aot_worker, prepared_a, logits_a, packed_a)
 
             prepared_s, _, logits_s, packed_s = stock_cache.prepare_packed(
                 stock_worker, stock_batch
             )
-            monkeypatch.setenv("SGLANG_SSD_AOT_DISPATCH", "0")
-            preds_s, misses_s = predict_fused_verify(stock_worker, prepared_s, logits_s, packed_s)
+            runner_s = stock_worker.model_runner
+            preds_s, updates_s = stock_step(
+                runner_s._model_def,
+                runner_s._model_state_def,
+                runner_s.model_state_leaves,
+                prepared_s.forward_batch,
+                runner_s.memory_pools,
+                logits_s,
+                packed_s,
+            )
+            runner_s.memory_pools.replace_all(updates_s)
 
         np.testing.assert_array_equal(np.asarray(preds_a), np.asarray(preds_s))
         np.testing.assert_array_equal(
@@ -535,7 +543,6 @@ def test_aot_dispatch_target_step_matches_stock_and_skips_recompilation(monkeypa
             np.asarray(stock_worker.model_runner.memory_pools.token_to_kv_pool.arr),
         )
         assert misses_a == (1 if step_idx == 0 else 0)
-        assert misses_s == (1 if step_idx == 0 else 0)
 
     assert hasattr(aot_worker._ssd_target_step, "dispatcher")
     assert aot_worker._ssd_target_step.dispatcher._enabled is True
@@ -699,7 +706,6 @@ def test_verify_invokes_on_submitted_before_device_get_collection(monkeypatch):
         )
         monkeypatch.setattr(sw, "_predict_async", fake_predict_async)
         monkeypatch.setattr(sw.jax, "device_get", tracking_device_get)
-        monkeypatch.setenv("SGLANG_SSD_FUSED_VERIFY", "0")
         result = standalone.verify(batch, on_submitted=lambda: events.append("on_submitted"))
         assert result is not None
         assert events == ["submit", "on_submitted", "device_get"]
@@ -766,7 +772,6 @@ def test_scheduler_defers_ssd_stream_output_until_next_verify_submit(monkeypatch
         cache_miss_count=0,
         standalone_verify=([1], np.array([2], dtype=np.int32)),
     )
-    monkeypatch.setenv("SGLANG_SSD_DEFER_OUTPUT", "1")
     sched.process_batch_result_decode(batch, result)
     assert events == ["free_begin", "finish_verify", "free_end"]
     assert sched._pending_ssd_postprocess is not None

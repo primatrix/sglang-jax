@@ -207,10 +207,6 @@ class StandaloneWorker:
             return 0
         params = getattr(req, "sampling_params", None)
         max_new_tokens = getattr(params, "max_new_tokens", None)
-        # Keep the helper usable with lightweight request doubles used by unit
-        # tests and by older integrations. Real Req instances always provide
-        # both limits; absent limits mean that only the configured draft width
-        # constrains the next candidate window.
         if max_new_tokens is None:
             return self.draft_tokens
         output_ids = getattr(req, "output_ids", ())
@@ -417,12 +413,7 @@ class StandaloneWorker:
     def _wait_for_ssd_neural(
         self, states: Sequence[_TargetRequest | None], limits: Sequence[int]
     ) -> None:
-        """Wait for complete current-prefix proposals, never a fallback.
-
-        OutcomeMessage already triggered promotion or active-prefix repair in
-        Draft. The receiver only accepts matching generations/rounds or exact
-        prefix rebases. The timeout checks liveness, not permission to proceed.
-        """
+        """Wait for complete current-prefix neural proposals."""
         with self.condition:
             expected = []
             for state, limit in zip(states, limits, strict=True):

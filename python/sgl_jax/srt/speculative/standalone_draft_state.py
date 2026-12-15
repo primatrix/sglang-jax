@@ -60,9 +60,6 @@ class DraftRequest:
     branches: dict[BranchKey, DraftNode] = field(default_factory=dict)
     window: tuple[int, ...] | None = None
     pending_outcome: BranchKey | None = None
-    # Target may finish verification while a Draft cohort is still in flight.
-    # Keep the outcome attached to that cohort until its futures are collected
-    # so branch promotion cannot retire rows that the device still owns.
     deferred_outcome: (
         tuple[
             int,
@@ -75,14 +72,8 @@ class DraftRequest:
         | None
     ) = None
     inflight_cohorts: int = 0
-    # Nodes from the previous logical round whose device futures are still
-    # being drained.  They must remain KV-live, but they must not be selected
-    # for a new host scheduled forward or publish candidates for the new round.
     retained_nodes: set[DraftNode] = field(default_factory=set)
     branch_accept_lengths: tuple[int, ...] | None = None
-    # Wall-clock set when a Target outcome leaves the active path without a
-    # ready candidate, cleared once the repaired active produces one. Owned by
-    # the producer thread; used only to measure outcome-to-ready latency.
     repair_started_at: float | None = None
 
     def plan(self, candidates: Sequence[int]) -> None:
@@ -92,14 +83,7 @@ class DraftRequest:
             self.window = window
 
     def active_ready_for_branches(self) -> bool:
-        """Report whether branch expansion can run without starving repair.
-
-        Branch nodes feed the next round; the active path feeds the current
-        verify. While the active path is still short of its planned window and
-        has not failed, defer branch expansion so the shared forward budget
-        repairs the active candidate first. A later scheduling pass expands the
-        branches once the active window is complete.
-        """
+        """Defer branch expansion while the active path is repairing its window."""
         if self.window is None or self.active.failed:
             return True
         return self.active.stream.ahead >= len(self.window)

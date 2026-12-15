@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import os
 from collections import Counter
 from functools import partial
 
@@ -20,10 +19,6 @@ from sgl_jax.srt.speculative.draft_extend_fused import (
     _prepare_device_array,
     _prepare_logits_metadata,
 )
-
-
-def _use_ssd_aot_dispatch() -> bool:
-    return os.getenv("SGLANG_SSD_AOT_DISPATCH", "1") != "0"
 
 
 class _AotStep:
@@ -264,12 +259,11 @@ class VerifyMetadataCache:
 
 
 def can_use_packed_verify(worker) -> bool:
-    """Return True when packed Target verify is enabled and supported on worker."""
+    """Return True when packed verification is supported on worker."""
     runner = getattr(worker, "model_runner", None)
     return (
         runner is not None
-        and os.getenv("SGLANG_SSD_FUSED_VERIFY", "0") == "1"
-        and os.getenv("SGLANG_SSD_PACKED_VERIFY", "0") == "1"
+        and hasattr(runner, "memory_pools")
         and getattr(runner.server_args, "dp_size", 1) == 1
         and not getattr(runner.server_args, "enable_lora", False)
         and type(runner.attn_backend) is FlashAttention
@@ -312,43 +306,22 @@ def prepare_cached_verify(worker, batch, *, packed=False):
 
 def predict_fused_verify(worker, batch, logits_metadata, packed_inputs=None):
     """Submit a single forward/selection executable and return its token future."""
-    from sgl_jax.srt.speculative.draft_extend_fused import (
-        _build_standalone_target_step,
-        _count_pjit_cpp_cache_miss,
-    )
+    from sgl_jax.srt.speculative.draft_extend_fused import _build_standalone_target_step
 
     runner = worker.model_runner
     if not hasattr(worker, "_ssd_target_step"):
-        step = _build_standalone_target_step()
-        worker._ssd_target_step = (
-            _AotStep(step, worker, "ssd-target-step") if _use_ssd_aot_dispatch() else step
+        worker._ssd_target_step = _AotStep(
+            _build_standalone_target_step(), worker, "ssd-target-step"
         )
     step = worker._ssd_target_step
-    if hasattr(step, "dispatcher"):
-        with jax.set_mesh(worker.mesh), timing.span("target.jit_dispatch"):
-            predictions, updates = step.dispatcher(
-                batch.forward_batch,
-                runner.memory_pools,
-                logits_metadata,
-                packed_inputs,
-            )
-        misses = step.dispatcher.last_call_missed
-    else:
-        with (
-            jax.set_mesh(worker.mesh),
-            _count_pjit_cpp_cache_miss() as count,
-            timing.span("target.jit_dispatch"),
-        ):
-            predictions, updates = step(
-                runner._model_def,
-                runner._model_state_def,
-                tuple(runner.model_state_leaves),
-                batch.forward_batch,
-                runner.memory_pools,
-                logits_metadata,
-                packed_inputs,
-            )
-        misses = count()
+    with jax.set_mesh(worker.mesh), timing.span("target.jit_dispatch"):
+        predictions, updates = step.dispatcher(
+            batch.forward_batch,
+            runner.memory_pools,
+            logits_metadata,
+            packed_inputs,
+        )
+    misses = step.dispatcher.last_call_missed
     with timing.span("target.install_kv"):
         runner.memory_pools.replace_all(updates)
     with timing.span("target.prefetch_predictions"):

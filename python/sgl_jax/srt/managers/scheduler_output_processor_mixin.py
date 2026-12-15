@@ -621,7 +621,6 @@ class SchedulerOutputProcessorMixin:
 
         if (
             standalone_verify is not None
-            and os.getenv("SGLANG_SSD_DEFER_OUTPUT", "1") != "0"
             and all_reqs
             and not batch.return_logprob
             and not batch.return_output_logprob_only

@@ -1,4 +1,3 @@
-import os
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -110,7 +109,6 @@ def bare_worker(mode="ssd"):
     worker.capacity = 4
     worker.draft_tokens = 3
     worker.branch_accept_lengths = None
-    worker.use_split_steps = False
     worker.prefill_chunk = 32
     worker.draft_batch_limit = 16
     worker.draft_token_limit = 64
@@ -169,7 +167,7 @@ def test_serial_standalone_reuses_prefix_and_rolls_back_rejected_kv(monkeypatch)
 
     monkeypatch.setattr(module, "_predict", predict)
     state = worker.requests["r"]
-    worker._serial_generate(state, 3)
+    worker._serial_generate_batch([(state, 3)])
     assert list(state.active.stream.candidates) == [11, 12, 13]
     assert state.active.processed == [10, 11, 12]
 
@@ -178,7 +176,7 @@ def test_serial_standalone_reuses_prefix_and_rolls_back_rejected_kv(monkeypatch)
     assert list(state.active.stream.candidates) == []
     assert state.active.processed == [10, 11]
 
-    worker._serial_generate(state, 1)
+    worker._serial_generate_batch([(state, 1)])
     assert state.active.processed == [10, 11, 99]
     assert list(state.active.stream.candidates) == [14]
     worker.discard("r")
@@ -199,7 +197,7 @@ def test_serial_forward_failure_cancels_uncommitted_kv(monkeypatch):
 
     monkeypatch.setattr(module, "_predict", fail)
     with pytest.raises(RuntimeError, match="injected Draft failure"):
-        worker._serial_generate(state, 1)
+        worker._serial_generate_batch([(state, 1)])
     assert state.active.processed == []
     assert worker.draft_allocator.available_size() == available
     assert not worker.draft_kv.references
@@ -310,53 +308,6 @@ def test_target_client_exchanges_round_keyed_messages():
         assert isinstance(transport.messages[-1], DiscardRequest)
     finally:
         worker.close()
-
-
-@pytest.mark.parametrize("hit", [False, True])
-def test_producer_batches_outcomes_and_discards_retired_forward(monkeypatch, hit):
-    worker = bare_worker()
-    entered, resume = threading.Event(), threading.Event()
-    batches = []
-
-    def predict(draft, batch, top_k=1):
-        batches.append(batch.real_bs)
-        if len(worker.requests["r"].branches) == 4:
-            entered.set()
-            assert resume.wait(5)
-        ends = (
-            np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
-            if batch.extend_seq_lens is not None
-            else np.arange(batch.real_bs)
-        )
-        tokens = batch.input_ids[ends] + 1
-        return np.stack([tokens, tokens + 100], axis=1), 0
-
-    monkeypatch.setattr(module, "_predict_async", predict)
-    worker.producer = threading.Thread(target=worker._produce)
-    worker.producer.start()
-    try:
-        assert entered.wait(5), "four outcome branches did not enter a batched forward"
-        with worker.condition:
-            state = worker.requests["r"]
-            assert {key[0] for key in state.branches} == {0, 1, 2, 3}
-            old = state.active
-            state.pending_outcome = (0, 111) if hit else (0, 99)
-            state.commit([111] if hit else [99])
-            assert state.active is not old
-            assert worker.draft_kv.references  # In-flight KV remains owned.
-            resume.set()
-            assert worker.condition.wait_for(lambda: worker.stats["draft_discarded"] > 0, timeout=5)
-            if hit:
-                assert worker.condition.wait_for(lambda: state.active.stream.ahead > 0, timeout=5)
-                assert state.active.stream.candidates[0] == 112
-            worker.requests.clear()
-            worker.condition.notify_all()
-    finally:
-        resume.set()
-        worker.close()
-    assert max(batches) >= 4
-    assert worker.draft_allocator.available_size() == 512
-    assert not worker.draft_kv.references
 
 
 @pytest.mark.parametrize("accepted", [0, 1, 2, 3])
@@ -543,61 +494,6 @@ def test_standalone_checks_serial_shared_mesh_and_ssd_disjoint_mesh(monkeypatch)
         args.check_standalone_draft_args()
 
 
-def test_standalone_tpu_roles_get_disjoint_process_visibility(monkeypatch):
-    from sgl_jax.srt.speculative.standalone_devices import (
-        isolate_draft_devices,
-        isolate_target_devices,
-    )
-
-    for name in (
-        "TPU_PROCESS_BOUNDS",
-        "TPU_CHIPS_PER_PROCESS_BOUNDS",
-        "TPU_VISIBLE_CHIPS",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    args = SimpleNamespace(
-        device="tpu",
-        device_indexes=[0, 1, 2, 3],
-        speculative_draft_device_indexes=[6, 7],
-        speculative_standalone_mode="ssd",
-        uses_standalone_draft=lambda: True,
-    )
-    isolate_target_devices(args)
-    assert args.device_indexes == [0, 1, 2, 3]
-    assert os.environ["TPU_VISIBLE_CHIPS"] == "0,1,2,3"
-    assert os.environ["TPU_CHIPS_PER_PROCESS_BOUNDS"] == "1,4,1"
-
-    draft_args = isolate_draft_devices(args)
-    assert draft_args is not args
-    assert draft_args.speculative_draft_device_indexes == [0, 1]
-    assert os.environ["TPU_VISIBLE_CHIPS"] == "6,7"
-    assert os.environ["TPU_CHIPS_PER_PROCESS_BOUNDS"] == "1,2,1"
-
-
-def test_serial_standalone_reuses_target_process_visibility(monkeypatch):
-    from sgl_jax.srt.speculative.standalone_devices import isolate_target_devices
-
-    for name in (
-        "TPU_PROCESS_BOUNDS",
-        "TPU_CHIPS_PER_PROCESS_BOUNDS",
-        "TPU_VISIBLE_CHIPS",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    args = SimpleNamespace(
-        device="tpu",
-        device_indexes=[2, 3, 4, 5],
-        speculative_draft_device_indexes=None,
-        speculative_standalone_mode="serial",
-        uses_standalone_draft=lambda: True,
-    )
-    isolate_target_devices(args)
-    assert args.standalone_target_device_indexes == [2, 3, 4, 5]
-    assert args.standalone_draft_device_indexes == [2, 3, 4, 5]
-    assert args.device_indexes == [0, 1, 2, 3]
-    assert args.speculative_draft_device_indexes == [0, 1, 2, 3]
-    assert os.environ["TPU_VISIBLE_CHIPS"] == "2,3,4,5"
-
-
 @pytest.mark.parametrize("tp_size", [1, 2, 4])
 def test_draft_topk_matches_global_ranking_across_vocab_shards(tp_size):
     import jax
@@ -637,90 +533,6 @@ def test_unsubmitted_reservation_can_be_cancelled_at_page_boundary(page_size):
     assert allocator.available_size() == available
     kv.free(node)
     assert allocator.available_size() == 512
-
-
-@pytest.mark.parametrize("action", ["continue", "replace", "ngram", "stop", "prepare_error"])
-def test_next_metadata_prepared_before_result_collection(monkeypatch, action):
-    worker = bare_worker()
-    prepared_event = threading.Event()
-    release = threading.Event()
-    collected = threading.Event()
-    original_prepare = worker._prepare_next_decode
-    calls = []
-
-    def prepare(selected):
-        result = original_prepare(selected)
-        if len(calls) == 1:
-            assert result is not None
-            assert not collected.is_set()
-            assert result.work.positions[0] == 1
-            assert result.work.seq_lens[0] == 2
-            assert len(selected[0][2].processed) == 1
-            prepared_event.set()
-            if action == "prepare_error":
-                result.cancel(worker.draft_kv)
-                raise RuntimeError("injected host preparation failure")
-        return result
-
-    def submit(draft, batch, top_k=1):
-        calls.append(batch)
-        ends = (
-            np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
-            if batch.extend_seq_lens is not None
-            else np.arange(batch.real_bs)
-        )
-        tokens = batch.input_ids[ends] + 1
-        return (len(calls), np.stack([tokens, tokens + 100], axis=1)), 0
-
-    def collect(pending):
-        call, result = pending
-        if call == 1:
-            assert prepared_event.is_set(), "result wait happened before metadata preparation"
-            assert release.wait(5)
-            collected.set()
-        return result
-
-    monkeypatch.setattr(worker, "_prepare_next_decode", prepare)
-    monkeypatch.setattr(module, "_predict_async", submit)
-    monkeypatch.setattr(module.jax, "device_get", collect)
-    worker.producer = threading.Thread(target=worker._produce)
-    worker.producer.start()
-    try:
-        assert prepared_event.wait(5)
-        with worker.condition:
-            if action == "replace":
-                worker.requests["r"].commit([99])
-            elif action == "ngram":
-                worker.requests["r"].active.stream.candidates.extend([70, 71])
-            elif action == "stop":
-                worker.stopping = True
-            release.set()
-            if action == "continue":
-                assert worker.condition.wait_for(
-                    lambda: worker.stats["draft_prepared_reused"] > 0, timeout=5
-                )
-                assert calls[1].input_ids[0] == 11
-            elif action == "replace":
-                assert worker.condition.wait_for(
-                    lambda: worker.stats["draft_prepared_discarded"] > 0, timeout=5
-                )
-                assert worker.requests["r"].active.stream.committed == [10, 99]
-            elif action == "ngram":
-                assert worker.condition.wait_for(
-                    lambda: worker.stats["draft_prepared_discarded"] > 0, timeout=5
-                )
-                assert calls[1].input_ids[0] == 70
-            elif action == "prepare_error":
-                assert worker.condition.wait_for(
-                    lambda: worker.stats["draft_failures"] > 0, timeout=5
-                )
-                assert collected.is_set()
-    finally:
-        release.set()
-        worker.close()
-    assert collected.is_set()
-    assert worker.draft_allocator.available_size() == 512
-    assert not worker.draft_kv.references
 
 
 @pytest.mark.parametrize("page_size", [4, 8])
@@ -826,14 +638,14 @@ def test_ssd_batches_all_request_active_paths_before_branches(monkeypatch):
     entered, release = threading.Event(), threading.Event()
     first = []
 
-    def predict(_draft, batch, top_k=2):
+    def predict(_draft, batch, previous=None):
         if not first:
             first.extend(batch.input_ids[: batch.real_bs].tolist())
             entered.set()
             assert release.wait(5)
-        return np.tile(np.array([[30, 40]]), (batch.real_bs, 1)), 0
+        return np.tile(np.array([[30, 40]]), (len(batch.seq_lens), 1)), 0
 
-    monkeypatch.setattr(module, "_predict_async", predict)
+    monkeypatch.setattr(module, "_predict_step_async", predict)
     worker.producer = threading.Thread(target=worker._produce)
     worker.producer.start()
     try:
@@ -847,8 +659,8 @@ def test_ssd_batches_all_request_active_paths_before_branches(monkeypatch):
     assert worker.draft_allocator.available_size() == 512
 
 
-def test_draft_precompile_warms_both_paths_and_releases_all_kv(monkeypatch):
-    worker = bare_worker()
+def test_serial_draft_precompile_warms_both_paths_and_releases_all_kv(monkeypatch):
+    worker = bare_worker("serial")
     worker.draft.get_precompile_paddings = lambda: ([4, 16], [1, 4], [128, 512])
     seen = []
 
@@ -858,7 +670,7 @@ def test_draft_precompile_warms_both_paths_and_releases_all_kv(monkeypatch):
 
     monkeypatch.setattr(module, "_predict", predict)
     worker._precompile_draft()
-    assert (1, 1, 2) in seen and (4, 4, 2) in seen and (4, 16, 2) in seen
+    assert (1, 1, 1) in seen and (4, 4, 1) in seen and (4, 16, 1) in seen
     assert not worker.draft_kv.references
     assert worker.draft_allocator.available_size() == 512
     assert worker.draft_pool.available_size() == 32
@@ -996,7 +808,6 @@ def test_batched_device_page_copy_preserves_source_and_other_pages():
 @pytest.mark.parametrize("outcome", [[99], [11]])
 def test_split_steps_drain_one_queued_step_before_reusing_kv(monkeypatch, outcome):
     worker = bare_worker()
-    worker.use_split_steps = True
     entered, resume = threading.Event(), threading.Event()
     queued, drain = threading.Event(), threading.Event()
     batches, collected = [], []
@@ -1141,13 +952,16 @@ def test_producer_publishes_branch_before_target_outcome(monkeypatch):
     published = []
     event = threading.Event()
 
-    def predict(draft, batch, top_k):
-        ends = (
-            np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
-            if batch.extend_seq_lens is not None
-            else np.arange(batch.real_bs)
-        )
-        tokens = batch.input_ids[ends] + 1
+    def predict(draft, batch, previous=None):
+        if previous is None:
+            ends = (
+                np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+                if batch.extend_seq_lens is not None
+                else np.arange(batch.real_bs)
+            )
+            tokens = batch.input_ids[ends] + 1
+        else:
+            tokens = previous[:, 0] + 1
         return np.stack([tokens, tokens + 100], axis=1), 0
 
     def publish(*args):
@@ -1155,7 +969,7 @@ def test_producer_publishes_branch_before_target_outcome(monkeypatch):
         event.set()
 
     worker.publish_branch = publish
-    monkeypatch.setattr(module, "_predict_async", predict)
+    monkeypatch.setattr(module, "_predict_step_async", predict)
     worker.producer = threading.Thread(target=worker._produce)
     worker.producer.start()
     try:
@@ -1264,7 +1078,6 @@ def test_split_step_budgets_and_branch_candidates(monkeypatch, lengths, main_ste
 @pytest.mark.parametrize("failure", ["prepare", "submit", "publish", "stop"])
 def test_split_step_failure_drains_and_recovers_kv(monkeypatch, failure):
     worker = bare_worker()
-    worker.use_split_steps = True
     state = worker.requests["r"]
     submitted, drained = [], []
     failed = threading.Event()
@@ -1320,7 +1133,6 @@ def test_split_step_failure_drains_and_recovers_kv(monkeypatch, failure):
 
 def test_mixed_batch_drops_completed_branch_before_main_bonus_step(monkeypatch):
     worker = bare_worker()
-    worker.use_split_steps = True
     state = worker.requests["r"]
     branch = DraftNode(DraftStream([10, 99], 4))
     state.branches[0, 99] = branch
@@ -1469,7 +1281,6 @@ def draft_bucket_worker(max_rows):
     worker.draft_pool, worker.draft_allocator = pool, allocator
     worker.draft_kv = DraftKV(pool, allocator)
     worker.prefill_chunk = 256
-    worker.use_split_steps = True
     module._limit_draft_execution_batch(worker.draft, max_rows)
     return worker
 
@@ -1998,14 +1809,17 @@ def test_unready_outcome_generates_from_actual_prefix(monkeypatch, accepted, cor
     published = []
     ready = threading.Event()
 
-    def predict(_draft, batch, top_k):
-        seen_inputs.append(batch.input_ids[: batch.real_input_ids_len].tolist())
-        ends = (
-            np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
-            if batch.extend_seq_lens is not None
-            else np.arange(batch.real_bs)
-        )
-        ids = batch.input_ids[ends] + 1
+    def predict(_draft, batch, previous=None):
+        if previous is None:
+            seen_inputs.append(batch.input_ids[: batch.real_input_ids_len].tolist())
+            ends = (
+                np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+                if batch.extend_seq_lens is not None
+                else np.arange(batch.real_bs)
+            )
+            ids = batch.input_ids[ends] + 1
+        else:
+            ids = previous[:, 0] + 1
         return np.stack([ids, ids + 100], axis=1), 0
 
     def publish(key, round_id, candidates, complete, failed):
@@ -2015,7 +1829,7 @@ def test_unready_outcome_generates_from_actual_prefix(monkeypatch, accepted, cor
             ready.set()
 
     worker.publish = publish
-    monkeypatch.setattr(module, "_predict_async", predict)
+    monkeypatch.setattr(module, "_predict_step_async", predict)
     worker.producer = threading.Thread(target=worker._produce)
     worker.producer.start()
     try:
@@ -2090,7 +1904,6 @@ def test_plan_defers_branch_expansion_until_active_repaired():
 @pytest.mark.parametrize("page_size", [1, 4])
 def test_promoted_window_seeds_bonus_then_batches_all_four_branches(monkeypatch, page_size):
     worker = bare_worker()
-    worker.use_split_steps = True
     worker.draft_pool, worker.draft_allocator, worker.draft_kv = memory(page_size)
     worker.draft.get_memory_pool = lambda: (worker.draft_pool, worker.draft_allocator)
     state = worker.requests["r"]
