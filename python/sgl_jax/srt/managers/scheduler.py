@@ -216,6 +216,17 @@ class Scheduler(
     """
 
     standalone_worker = None
+    _pending_ssd_postprocess = None
+
+    def _flush_pending_ssd_postprocess(self):
+        pending = self._pending_ssd_postprocess
+        if pending is None:
+            return
+        self._pending_ssd_postprocess = None
+        from sgl_jax.srt.speculative import standalone_timing as timing
+
+        with timing.span("target.deferred_stream_output"):
+            pending()
 
     def __init__(
         self,
@@ -978,11 +989,14 @@ class Scheduler(
                 else self.recv_requests()
             )
             # Assign DP rank to incoming requests
+            if recv_reqs:
+                self._flush_pending_ssd_postprocess()
             recv_reqs = self.select_dp_for_request(recv_reqs)
             self.process_input_requests(recv_reqs)
 
             # Skip batch processing when engine is paused
             if self._engine_paused:
+                self._flush_pending_ssd_postprocess()
                 continue
 
             _it1 = time.perf_counter() if self.pd == "pathways" else 0.0
@@ -1010,6 +1024,7 @@ class Scheduler(
                         sum(len(i.reqs) for i in self.running_batch.reqs_info),
                     )
             else:
+                self._flush_pending_ssd_postprocess()
                 self.on_idle()
 
                 # Elegant wait if idle
@@ -2457,8 +2472,11 @@ class Scheduler(
                 if not req.finished() and not req.is_retracted and req.is_chunked == 0:
                     self.standalone_worker.open(req)
             if batch.forward_mode.is_decode():
-                verified = self.standalone_worker.verify(batch)
+                verified = self.standalone_worker.verify(
+                    batch, on_submitted=self._flush_pending_ssd_postprocess
+                )
                 if verified is not None:
+                    self._flush_pending_ssd_postprocess()
                     bid, tokens, accepted, widths, misses = verified
                     return GenerationBatchResult(
                         logits_output=None,
@@ -2469,6 +2487,7 @@ class Scheduler(
                         cache_miss_count=misses,
                         standalone_verify=(accepted, widths),
                     )
+            self._flush_pending_ssd_postprocess()
 
         # Run forward
         assert self.is_generation

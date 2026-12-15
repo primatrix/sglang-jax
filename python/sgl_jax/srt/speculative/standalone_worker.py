@@ -22,6 +22,7 @@ from sgl_jax.srt.speculative import standalone_timing as timing
 from sgl_jax.srt.speculative.standalone_draft_engine import (
     _allocate,
     _predict,
+    _predict_async,
     _trim,
     _worker_batch,
 )
@@ -53,12 +54,17 @@ from sgl_jax.srt.speculative.standalone_transport import (
     DraftTransport,
     SerialDraftTransport,
 )
+from sgl_jax.srt.speculative.standalone_verify import (
+    can_use_packed_verify,
+    predict_fused_verify,
+)
 
 if TYPE_CHECKING:
     from sgl_jax.srt.managers.tp_worker import ModelWorker
     from sgl_jax.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+_DEFAULT_PREDICT = _predict
 
 # Small SSD batches require complete neural proposals, including after a
 # missed outcome. Larger batches retain the bounded-wait policy.
@@ -314,7 +320,7 @@ class StandaloneWorker:
 
     @partial(jax.profiler.annotate_function, name="standalone/target/open_request")
     def open(self, req: Req) -> None:
-        if not self.eligible(req):
+        if req.rid in self.requests or not self.eligible(req):
             return
         command = None
         with self.condition:
@@ -472,7 +478,7 @@ class StandaloneWorker:
         return limits
 
     @partial(jax.profiler.annotate_function, name="standalone/ssd/target/round")
-    def verify(self, batch: ScheduleBatch) -> VerifyResult | None:
+    def verify(self, batch: ScheduleBatch, *, on_submitted=None) -> VerifyResult | None:
         info = batch.reqs_info[0]
         reqs = info.reqs
         if not reqs or len(reqs) > self.max_width or any(not self.eligible(req) for req in reqs):
@@ -564,27 +570,73 @@ class StandaloneWorker:
             inputs = [
                 [int(anchor), *ids] for anchor, ids in zip(info.input_ids, candidates, strict=True)
             ]
-            slots = np.concatenate(
-                [
-                    pool.req_to_token[row, start - 1 : start + width - 1]
-                    for row, start, width in zip(rows, starts, widths, strict=True)
-                ]
-            )
-            work = _worker_batch(
-                self.target,
-                acc_global_bid(),
-                rows,
-                starts - 1,
-                inputs,
-                slots,
-                decode=bool(np.all(widths == 1)),
-                verify_buckets=self.verify_buckets,
+            if len(rows) == 1:
+                s0 = int(starts[0])
+                slots = pool.req_to_token[int(rows[0]), s0 - 1 : s0 + int(widths[0]) - 1]
+            else:
+                slots = np.concatenate(
+                    [
+                        pool.req_to_token[row, start - 1 : start + width - 1]
+                        for row, start, width in zip(rows, starts, widths, strict=True)
+                    ]
+                )
+            bid = acc_global_bid()
+            direct_packed = None
+            if _predict is _DEFAULT_PREDICT and can_use_packed_verify(self.target):
+                cache = getattr(self.target, "_standalone_verify_metadata_cache", None)
+                if cache is not None:
+                    with timing.span("target.prepare_metadata"):
+                        direct_packed = cache.prepare_packed_target_direct(
+                            self.target,
+                            rows,
+                            starts - 1,
+                            widths,
+                            inputs,
+                            slots,
+                            self.verify_buckets,
+                        )
+            work = (
+                None
+                if direct_packed is not None
+                else _worker_batch(
+                    self.target,
+                    bid,
+                    rows,
+                    starts - 1,
+                    inputs,
+                    slots,
+                    decode=bool(np.all(widths == 1)),
+                    verify_buckets=self.verify_buckets,
+                )
             )
         with (
             jax.profiler.TraceAnnotation("standalone/ssd/target/execute_verify"),
             timing.span("target.execute_verify", rows=timing_rows),
         ):
-            predictions, misses = _predict(self.target, work, cache_metadata=True)
+            if direct_packed is not None:
+                prepared, _, logits_metadata, packed_inputs = direct_packed
+                with timing.span("model.submit", batch_id=bid):
+                    ids, misses = predict_fused_verify(
+                        self.target, prepared, logits_metadata, packed_inputs
+                    )
+                if on_submitted is not None:
+                    on_submitted()
+                with (
+                    jax.profiler.TraceAnnotation("standalone/host/collect_predictions"),
+                    timing.span("model.collect", batch_id=bid),
+                ):
+                    predictions = np.asarray(jax.device_get(ids))
+            elif on_submitted is not None and _predict is _DEFAULT_PREDICT:
+                with timing.span("model.submit", batch_id=bid):
+                    ids, misses = _predict_async(self.target, work, cache_metadata=True)
+                on_submitted()
+                with (
+                    jax.profiler.TraceAnnotation("standalone/host/collect_predictions"),
+                    timing.span("model.collect", batch_id=bid),
+                ):
+                    predictions = np.asarray(jax.device_get(ids))
+            else:
+                predictions, misses = _predict(self.target, work, cache_metadata=True)
             self.stats["target_compile_misses"] += misses
 
         with (
@@ -608,7 +660,7 @@ class StandaloneWorker:
                 for count in accepted:
                     # Unlike framework accept_length, this excludes Target's bonus.
                     self.stats[f"accepted_draft_length_{count}"] += 1
-        return work.bid, outputs, accepted, widths, misses
+        return bid, outputs, accepted, widths, misses
 
     @partial(jax.profiler.annotate_function, name="standalone/ssd/target/trim_rejected_kv")
     def finish_verify(

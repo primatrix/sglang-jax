@@ -707,11 +707,11 @@ def ssd_repair_lifecycles(args, target, tokenizer, template_req):
                     for i, req in enumerate(reqs):
                         previous = len(req.output_ids)
                         req.output_ids.extend(outputs[i])
+                        if round_id == 1:
+                            req.finished = lambda: True
                         worker.finish_verify(
                             batch, i, len(outputs[i]), accepted[i], widths[i], outputs[i]
                         )
-                        if round_id == 1:
-                            req.finished = lambda: True
                         worker.commit(req, previous)
                 final = worker.snapshot()
                 assert final.get("ngram_candidates", 0) == initial.get("ngram_candidates", 0)

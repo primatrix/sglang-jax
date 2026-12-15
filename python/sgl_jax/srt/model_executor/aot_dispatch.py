@@ -121,6 +121,8 @@ class AotDispatcher:
         stable_flat_args: tuple,
         name: str,
         compiler_options_fn=None,
+        *,
+        always_enable: bool = False,
     ):
         self._jit_fn = jit_fn
         self._stable_call_args = stable_call_args
@@ -129,7 +131,13 @@ class AotDispatcher:
         self._cache = {}
         self._name = name
         self._compiler_options_fn = compiler_options_fn
-        self._enabled = None  # decided on first call from flat arg count
+        self._enabled = True if always_enable else None  # decided on first call if None
+        self.last_call_missed = 0
+
+    def _cache_size(self) -> int:
+        if self._enabled:
+            return len(self._cache)
+        return self._jit_fn._cache_size()
 
     def invalidate(self) -> None:
         self._cache.clear()
@@ -155,6 +163,7 @@ class AotDispatcher:
         self._cache.clear()
 
     def __call__(self, *dyn_args):
+        self.last_call_missed = 0
         if self._enabled is False:
             return self._jit_fn(*self._stable_call_args, *dyn_args)
         if tuple(id(a) for a in self._stable_flat_args) != self._stable_ids:
@@ -165,10 +174,20 @@ class AotDispatcher:
         dyn_leaves, dyn_tree = jax.tree_util.tree_flatten(dyn_args)
         # Batch mode and other pytree metadata can change the program even
         # when all array shapes match. Scalar types also affect compilation.
-        avals = [jax.typeof(a) for a in dyn_leaves]
-        key = (dyn_tree, tuple((a.shape, a.dtype, a.weak_type) for a in avals))
+        key = (
+            dyn_tree,
+            tuple(
+                (
+                    (a.shape, a.dtype, a.weak_type)
+                    if isinstance(a, jax.Array)
+                    else ((aval := jax.typeof(a)).shape, aval.dtype, aval.weak_type)
+                )
+                for a in dyn_leaves
+            ),
+        )
         entry = self._cache.get(key)
         if entry is None:
+            self.last_call_missed = 1
             return self._compile_and_first_call(key, dyn_args)
         if entry is _FALLBACK:
             return self._jit_fn(*self._stable_call_args, *dyn_args)

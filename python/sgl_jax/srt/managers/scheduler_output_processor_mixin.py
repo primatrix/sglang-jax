@@ -612,6 +612,36 @@ class SchedulerOutputProcessorMixin:
                 all_reqs.extend(info.reqs)
 
         self.set_next_batch_sampling_info_done(batch)
+        self.forward_ct_decode = (self.forward_ct_decode + 1) % (1 << 30)
+        batch.cache_miss_count = cache_miss_count
+        should_log_stats = (
+            self.forward_ct_decode % self.server_args.decode_log_interval == 0
+            or batch.cache_miss_count > 0
+        )
+
+        if (
+            standalone_verify is not None
+            and os.getenv("SGLANG_SSD_DEFER_OUTPUT", "1") != "0"
+            and all_reqs
+            and not batch.return_logprob
+            and not batch.return_output_logprob_only
+            and cache_miss_count == 0
+            and all(not req.finished() for req in all_reqs)
+        ):
+            self.token_to_kv_pool_allocator.free_group_end()
+            self._flush_pending_ssd_postprocess()
+
+            def _deferred_postprocess(
+                reqs=all_reqs,
+                log_batch=batch if should_log_stats else None,
+            ):
+                self.stream_output(reqs, False, False, cache_miss_count=0)
+                if log_batch is not None:
+                    self.log_decode_stats(running_batch=log_batch)
+
+            self._pending_ssd_postprocess = _deferred_postprocess
+            return
+
         self.stream_output(
             all_reqs,
             batch.return_logprob,
@@ -620,13 +650,7 @@ class SchedulerOutputProcessorMixin:
         )
         self.token_to_kv_pool_allocator.free_group_end()
 
-        self.forward_ct_decode = (self.forward_ct_decode + 1) % (1 << 30)
-        batch.cache_miss_count = cache_miss_count
-
-        if (
-            self.forward_ct_decode % self.server_args.decode_log_interval == 0
-            or batch.cache_miss_count > 0
-        ):
+        if should_log_stats:
             self.log_decode_stats(running_batch=batch)
 
     def add_input_logprob_return_values(

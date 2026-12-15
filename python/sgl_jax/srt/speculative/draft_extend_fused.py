@@ -1025,7 +1025,12 @@ def _build_standalone_draft_step(candidate_ranker):
         memory_pools,
         logits_metadata,
         previous_ranked,
+        packed_inputs=None,
     ):
+        if packed_inputs is not None:
+            forward_batch, logits_metadata = _unpack_standalone_verify(
+                forward_batch, logits_metadata, packed_inputs
+            )
         state = jax.tree_util.tree_unflatten(model_state_def, model_leaves)
         model = nnx.merge(model_def, state)
         backend = forward_batch.attn_backend
@@ -1040,7 +1045,9 @@ def _build_standalone_draft_step(candidate_ranker):
         with jax.named_scope("decode_token" if decode else "extend_prefix"):
             # Native attention (CPU) consumes ForwardBatch directly. FA carries
             # page metadata in its pytree and rebuilds dynamic offsets here.
-            if getattr(backend, "forward_metadata", None) is not None:
+            # When packed_inputs was unpacked above, forward_metadata is already
+            # rebuilt for this step.
+            if packed_inputs is None and getattr(backend, "forward_metadata", None) is not None:
                 if decode:
                     backend.forward_metadata = _make_eagle3_decode_metadata(
                         backend.forward_metadata,
@@ -1072,6 +1079,28 @@ def _build_standalone_draft_step(candidate_ranker):
                     forward_batch.seq_lens,
                     jnp.where(valid, forward_batch.out_cache_loc + 1, -1),
                 )
+                if packed_inputs is not None:
+                    # One immutable device buffer carries the next step's dynamic
+                    # metadata. Reuse is allowed only within the same page/rows.
+                    # The next token itself is supplied by previous_ranked.
+                    n = forward_batch.input_ids.shape[0]
+                    bs = forward_batch.seq_lens.shape[0]
+                    seq_lens, positions, slots = next_decode
+                    sharding = jax.typeof(packed_inputs).sharding
+                    # A size-one slice can drop the explicit data axis on TPU.
+                    # Normalize operands before concatenate, not just its result.
+                    next_decode = jnp.concatenate(
+                        tuple(
+                            jax.sharding.reshard(value, sharding)
+                            for value in (
+                                packed_inputs[:n],
+                                positions,
+                                slots,
+                                seq_lens,
+                                packed_inputs[3 * n + bs :],
+                            )
+                        )
+                    )
         return ranked, updates, next_decode
 
     return standalone_draft_step

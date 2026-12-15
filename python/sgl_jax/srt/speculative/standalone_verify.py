@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from collections import Counter
 from functools import partial
 
@@ -21,6 +22,35 @@ from sgl_jax.srt.speculative.draft_extend_fused import (
 )
 
 
+def _use_ssd_aot_dispatch() -> bool:
+    return os.getenv("SGLANG_SSD_AOT_DISPATCH", "1") != "0"
+
+
+class _AotStep:
+    """Dispatch a standalone step via AotDispatcher to avoid per-arg pjit overhead."""
+
+    def __init__(self, jit_fn, worker, name: str, *, compiler_options_fn=None):
+        from sgl_jax.srt.model_executor.aot_dispatch import AotDispatcher
+
+        runner = worker.model_runner
+        leaves = tuple(runner.model_state_leaves)
+        self._jit_fn = jit_fn
+        self.dispatcher = AotDispatcher(
+            jit_fn,
+            stable_call_args=(runner._model_def, runner._model_state_def, leaves),
+            stable_flat_args=(runner._model_def, leaves),
+            name=name,
+            compiler_options_fn=compiler_options_fn,
+            always_enable=True,
+        )
+
+    def _cache_size(self) -> int:
+        return self.dispatcher._cache_size()
+
+    def __call__(self, model_def, model_state_def, model_leaves, *dynamic):
+        return self.dispatcher(*dynamic)
+
+
 class VerifyMetadataCache:
     """Keep one immutable Host snapshot and device array per metadata field.
 
@@ -33,15 +63,22 @@ class VerifyMetadataCache:
         self.arrays = {}
         self.templates = {}
         self.stats = Counter()
+        self._data_shardings = {}
 
-    def upload(self, value, sharding, name=None):
+    def _data_sharding(self, mesh):
+        sharding = self._data_shardings.get(mesh)
+        if sharding is None:
+            sharding = self._data_shardings[mesh] = NamedSharding(mesh, P("data"))
+        return sharding
+
+    def upload(self, value, sharding, name=None, *, owned=False):
         if value is None:
             return None
         if name is None or isinstance(value, jax.Array):
             return _prepare_device_array(value, sharding, name)
         if name in ("attention.seq_lens", "logits.extend_seq_lens"):
             name = "forward." + name.split(".", 1)[1]
-        host = np.asarray(value)
+        host = value if owned else np.asarray(value)
         previous = self.arrays.get(name)
         if previous is not None:
             snapshot, old_sharding, device = previous
@@ -52,7 +89,7 @@ class VerifyMetadataCache:
             ):
                 self.stats["reused_arrays"] += 1
                 return device
-        snapshot = np.array(host, copy=True, order="C")
+        snapshot = host if owned else np.array(host, copy=True, order="C")
         snapshot.flags.writeable = False
         # This path is limited to one host owning the entire mesh. Let PJRT
         # distribute the single immutable Host buffer, instead of building an
@@ -108,33 +145,136 @@ class VerifyMetadataCache:
         The template holds only shapes/static model options. Every mutable
         token, row, length, slot and page field is replaced inside the JIT.
         """
-        key = (batch.forward_mode, len(batch.input_ids), len(batch.seq_lens), len(batch.cache_loc))
+        n = len(batch.input_ids)
+        bs = len(batch.seq_lens)
+        cache_len = len(batch.cache_loc)
+        key = (batch.forward_mode, n, bs, cache_len)
         template = self.templates.get(key)
         if template is None:
             template = self.templates[key] = self.prepare(worker, batch)
         prepared, metadata, logits = template
-        zero_rows = np.zeros_like(batch.seq_lens)
-        fields = [
-            batch.input_ids,
-            batch.positions,
-            batch.out_cache_loc,
-            batch.seq_lens,
-            batch.req_pool_indices,
-            zero_rows if batch.extend_prefix_lens is None else batch.extend_prefix_lens,
-            zero_rows if batch.extend_seq_lens is None else batch.extend_seq_lens,
-        ]
-        if not batch.forward_mode.is_decode():
-            fields.append(batch.logits_indices)
-        fields.append(
-            batch.cache_loc[:: worker.model_runner.attn_backend.page_size]
-            // worker.model_runner.attn_backend.page_size
-        )
-        packed = self.upload(
-            np.concatenate(fields).astype(np.int32, copy=False),
-            NamedSharding(worker.mesh, P("data")),
-            "packed_verify",
-        )
+        page_size = worker.model_runner.attn_backend.page_size
+        decode = batch.forward_mode.is_decode()
+        pages_len = (cache_len + page_size - 1) // page_size
+        logits_len = 0 if decode else len(batch.logits_indices)
+        total = 3 * n + 4 * bs + logits_len + pages_len
+        buf = np.empty(total, dtype=np.int32)
+        buf[0:n] = batch.input_ids
+        buf[n : 2 * n] = batch.positions
+        buf[2 * n : 3 * n] = batch.out_cache_loc
+        offset = 3 * n
+        buf[offset : offset + bs] = batch.seq_lens
+        offset += bs
+        buf[offset : offset + bs] = batch.req_pool_indices
+        offset += bs
+        if batch.extend_prefix_lens is None:
+            buf[offset : offset + bs] = 0
+        else:
+            buf[offset : offset + bs] = batch.extend_prefix_lens
+        offset += bs
+        if batch.extend_seq_lens is None:
+            buf[offset : offset + bs] = 0
+        else:
+            buf[offset : offset + bs] = batch.extend_seq_lens
+        offset += bs
+        if not decode:
+            buf[offset : offset + logits_len] = batch.logits_indices
+            offset += logits_len
+        np.floor_divide(batch.cache_loc[::page_size], page_size, out=buf[offset:])
+        packed = self.upload(buf, self._data_sharding(worker.mesh), "packed_verify", owned=True)
         return prepared, metadata, logits, packed
+
+    @partial(jax.profiler.annotate_function, name="standalone/ssd/target/pack_metadata_direct")
+    def prepare_packed_target_direct(
+        self,
+        worker,
+        rows,
+        starts,
+        widths,
+        inputs,
+        slots,
+        verify_buckets,
+    ):
+        """Fill the packed Target verify buffer directly on a warm template.
+
+        Skips ModelWorkerBatch construction and the token-sized cache_loc array
+        once the shape template exists in self.templates. Returns None on first
+        use of a shape so the caller populates the template through the regular
+        batch builder.
+        """
+        from sgl_jax.srt.model_executor.forward_batch_info import ForwardMode
+        from sgl_jax.srt.utils.common_utils import pad_to_bucket
+
+        pool, allocator = worker.get_memory_pool()
+        token_buckets, bs_buckets, cache_buckets = worker.get_precompile_paddings()
+        decode = bool(np.all(widths == 1))
+        count = int(widths.sum())
+        bs, bucket = pad_to_bucket(len(rows), bs_buckets)
+        n = bs if decode else pad_to_bucket(count, verify_buckets or token_buckets)[0]
+        cache_len = cache_buckets[bucket]
+        mode = ForwardMode.DECODE if decode else ForwardMode.EXTEND
+        template = self.templates.get((mode, n, bs, cache_len))
+        if template is None:
+            return None
+        prepared, metadata, logits = template
+        page_size = worker.model_runner.attn_backend.page_size
+        pages_len = (cache_len + page_size - 1) // page_size
+        logits_len = 0 if decode else n
+        total = 3 * n + 4 * bs + logits_len + pages_len
+        buf = np.zeros(total, dtype=np.int32)
+        num_rows = len(rows)
+        ends = starts + widths
+        if num_rows == 1:
+            row_tokens = inputs[0]
+            w = len(row_tokens)
+            buf[:w] = row_tokens
+            s0 = int(starts[0])
+            buf[n : n + w] = np.arange(s0, s0 + w, dtype=np.int32)
+        else:
+            pos = 0
+            for row_tokens, start, end in zip(inputs, starts, ends, strict=True):
+                w = len(row_tokens)
+                buf[pos : pos + w] = row_tokens
+                buf[n + pos : n + pos + w] = np.arange(int(start), int(end), dtype=np.int32)
+                pos += w
+        buf[2 * n : 3 * n] = -1
+        buf[2 * n : 2 * n + len(slots)] = slots
+        offset = 3 * n
+        buf[offset : offset + num_rows] = ends
+        offset += bs
+        buf[offset : offset + num_rows] = rows
+        offset += bs
+        if not decode:
+            buf[offset : offset + num_rows] = starts
+        offset += bs
+        if not decode:
+            buf[offset : offset + num_rows] = widths
+        offset += bs
+        if not decode:
+            buf[offset : offset + n] = np.arange(n, dtype=np.int32)
+            offset += n
+        req_to_token = pool.req_to_token
+        for row, end in zip(rows, ends, strict=True):
+            page_starts = req_to_token[int(row), : int(end) : page_size]
+            npages = len(page_starts)
+            np.floor_divide(page_starts, page_size, out=buf[offset : offset + npages])
+            offset += npages
+        packed = self.upload(buf, self._data_sharding(worker.mesh), "packed_verify", owned=True)
+        return prepared, metadata, logits, packed
+
+
+def can_use_packed_verify(worker) -> bool:
+    """Return True when packed Target verify is enabled and supported on worker."""
+    runner = getattr(worker, "model_runner", None)
+    return (
+        runner is not None
+        and os.getenv("SGLANG_SSD_FUSED_VERIFY", "0") == "1"
+        and os.getenv("SGLANG_SSD_PACKED_VERIFY", "0") == "1"
+        and not getattr(runner.server_args, "enable_lora", False)
+        and type(runner.attn_backend) is FlashAttention
+        and getattr(runner.attn_backend, "swa_index_mapping", None) is None
+        and len(worker.mesh.local_devices) == worker.mesh.size
+    )
 
 
 def prepare_cached_verify(worker, batch, *, packed=False):
@@ -178,23 +318,38 @@ def predict_fused_verify(worker, batch, logits_metadata, packed_inputs=None):
 
     runner = worker.model_runner
     if not hasattr(worker, "_ssd_target_step"):
-        worker._ssd_target_step = _build_standalone_target_step()
-    with (
-        jax.set_mesh(worker.mesh),
-        _count_pjit_cpp_cache_miss() as count,
-        timing.span("target.jit_dispatch"),
-    ):
-        predictions, updates = worker._ssd_target_step(
-            runner._model_def,
-            runner._model_state_def,
-            tuple(runner.model_state_leaves),
-            batch.forward_batch,
-            runner.memory_pools,
-            logits_metadata,
-            packed_inputs,
+        step = _build_standalone_target_step()
+        worker._ssd_target_step = (
+            _AotStep(step, worker, "ssd-target-step") if _use_ssd_aot_dispatch() else step
         )
+    step = worker._ssd_target_step
+    if hasattr(step, "dispatcher"):
+        with jax.set_mesh(worker.mesh), timing.span("target.jit_dispatch"):
+            predictions, updates = step.dispatcher(
+                batch.forward_batch,
+                runner.memory_pools,
+                logits_metadata,
+                packed_inputs,
+            )
+        misses = step.dispatcher.last_call_missed
+    else:
+        with (
+            jax.set_mesh(worker.mesh),
+            _count_pjit_cpp_cache_miss() as count,
+            timing.span("target.jit_dispatch"),
+        ):
+            predictions, updates = step(
+                runner._model_def,
+                runner._model_state_def,
+                tuple(runner.model_state_leaves),
+                batch.forward_batch,
+                runner.memory_pools,
+                logits_metadata,
+                packed_inputs,
+            )
+        misses = count()
     with timing.span("target.install_kv"):
         runner.memory_pools.replace_all(updates)
     with timing.span("target.prefetch_predictions"):
         predictions.copy_to_host_async()
-    return predictions, count()
+    return predictions, misses

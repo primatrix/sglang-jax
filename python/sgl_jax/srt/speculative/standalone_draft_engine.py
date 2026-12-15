@@ -56,9 +56,34 @@ def _pad(
 
 
 def _allocate(pool, allocator, rows, starts, widths):
+    from sgl_jax.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
+
     count = int(widths.sum())
+    if count == 0:
+        return np.empty(0, dtype=np.int32)
     ends = starts + widths
-    if allocator.page_size == 1:
+    page_size = allocator.page_size
+    if (
+        type(allocator) is PagedTokenToKVPoolAllocator
+        and page_size > 1
+        and np.all(starts > 0)
+        and np.all((starts - 1) // page_size == (ends - 1) // page_size)
+    ):
+        slots = np.empty(count, dtype=np.int32)
+        offset = 0
+        req_to_token = pool.req_to_token
+        for row, start, end, width in zip(rows, starts, ends, widths, strict=True):
+            w = int(width)
+            if w:
+                r = int(row)
+                s = int(start)
+                base = int(req_to_token[r, s - 1]) + 1
+                row_slots = np.arange(base, base + w, dtype=np.int32)
+                pool.write((r, slice(s, int(end))), row_slots)
+                slots[offset : offset + w] = row_slots
+                offset += w
+        return slots
+    if page_size == 1:
         slots = allocator.alloc(count)
     else:
         last = [
@@ -231,7 +256,7 @@ class _DraftStepContext:
     forward: Any
     logits: Any
     ranked: jax.Array
-    next_decode: tuple[jax.Array, jax.Array, jax.Array] | None
+    next_decode: tuple[jax.Array, jax.Array, jax.Array] | jax.Array | None
 
 
 @jax.jit
@@ -265,8 +290,6 @@ def _precompile_draft_compaction(worker) -> int:
 def _predict_step_async(worker, batch, previous_ranked=None):
     """Dispatch exactly one forward, optionally consuming a previous device future."""
     from sgl_jax.srt.speculative.draft_extend_fused import (
-        _build_standalone_draft_step,
-        _count_pjit_cpp_cache_miss,
         _make_forward_batch,
         _prepare_device_array,
         _prepare_logits_metadata,
@@ -274,8 +297,43 @@ def _predict_step_async(worker, batch, previous_ranked=None):
 
     runner = worker.model_runner
     context = getattr(worker, "_ssd_step_context", None)
-    same_page_mapping = (
+    reuse = (
         context is not None
+        and previous_ranked is context.ranked
+        and context.next_decode is not None
+        and batch.forward_mode.is_decode()
+        and batch.cache_loc is context.work.cache_loc
+        and batch.req_pool_indices is context.work.req_pool_indices
+    )
+    if reuse and isinstance(context.next_decode, jax.Array):
+        # The previous model step advanced the packed lengths/slots on device.
+        # Keep its page/row mapping only while the Host mapping is unchanged.
+        worker._ssd_metadata_reuses = getattr(worker, "_ssd_metadata_reuses", 0) + 1
+        return _dispatch_draft_step(
+            worker, batch, context.forward, context.logits, previous_ranked, context.next_decode
+        )
+    if os.getenv("SGLANG_SSD_PACKED_DRAFT", "0") == "1":
+        from sgl_jax.srt.speculative.standalone_verify import prepare_cached_verify
+
+        with timing.span("draft.prepare_packed_metadata"):
+            prepared, options = prepare_cached_verify(worker, batch, packed=True)
+        if "packed_inputs" in options:
+            worker._ssd_packed_steps = getattr(worker, "_ssd_packed_steps", 0) + 1
+            return _dispatch_draft_step(
+                worker,
+                batch,
+                prepared.forward_batch,
+                options["logits_metadata"],
+                previous_ranked,
+                options["packed_inputs"],
+            )
+    same_page_mapping = (
+        # CPU's test mesh is an AbstractMesh whose callback-based upload path
+        # is intentionally unsupported. TPU uses a concrete PJRT mesh.
+        jax.default_backend() == "tpu"
+        and context is not None
+        and not isinstance(context.next_decode, jax.Array)
+        and getattr(runner.attn_backend, "page_size", None) is not None
         and batch.forward_mode.is_decode()
         and context.work.forward_mode.is_decode()
         and batch.cache_loc is not None
@@ -286,17 +344,6 @@ def _predict_step_async(worker, batch, previous_ranked=None):
         )
         and np.array_equal(batch.req_pool_indices, context.work.req_pool_indices)
         and len(batch.seq_lens) == len(context.work.seq_lens)
-        # CPU's test mesh is an AbstractMesh whose callback-based upload path
-        # is intentionally unsupported. TPU uses a concrete PJRT mesh.
-        and jax.default_backend() == "tpu"
-    )
-    reuse = (
-        context is not None
-        and previous_ranked is context.ranked
-        and context.next_decode is not None
-        and batch.forward_mode.is_decode()
-        and batch.cache_loc is context.work.cache_loc
-        and batch.req_pool_indices is context.work.req_pool_indices
     )
     if reuse:
         with jax.profiler.TraceAnnotation("standalone/ssd/draft/reuse_decode_metadata"):
@@ -332,6 +379,24 @@ def _predict_step_async(worker, batch, previous_ranked=None):
             forward.attn_backend = copy.copy(runner.attn_backend)
             metadata = _prepare_logits_metadata(batch, worker.mesh, include_accept_lens=False)
             worker._ssd_metadata_rebuilds = getattr(worker, "_ssd_metadata_rebuilds", 0) + 1
+    return _dispatch_draft_step(worker, batch, forward, metadata, previous_ranked)
+
+
+def _dispatch_draft_step(worker, batch, forward, metadata, previous_ranked, packed_inputs=None):
+    from sgl_jax.srt.model_executor.aot_dispatch import (
+        decode_no_sc_gather_compiler_options_fn,
+    )
+    from sgl_jax.srt.speculative.draft_extend_fused import (
+        _build_standalone_draft_step,
+        _count_pjit_cpp_cache_miss,
+        _prepare_device_array,
+    )
+    from sgl_jax.srt.speculative.standalone_verify import (
+        _AotStep,
+        _use_ssd_aot_dispatch,
+    )
+
+    runner = worker.model_runner
     if batch.forward_mode.is_decode() and previous_ranked is None:
         # Match the shape/dtype/sharding of a device-to-device continuation.
         # Otherwise None vs Array creates two full-model decode executables
@@ -341,27 +406,49 @@ def _predict_step_async(worker, batch, previous_ranked=None):
             NamedSharding(worker.mesh, P("data", None)),
         )
     if not hasattr(worker, "_ssd_step"):
-        worker._ssd_step = _build_standalone_draft_step(
-            lambda logits: _draft_topk(logits, worker.mesh, 2)
+        step = _build_standalone_draft_step(lambda logits: _draft_topk(logits, worker.mesh, 2))
+        worker._ssd_step = (
+            _AotStep(
+                step,
+                worker,
+                "ssd-draft-step",
+                compiler_options_fn=decode_no_sc_gather_compiler_options_fn(),
+            )
+            if _use_ssd_aot_dispatch()
+            else step
         )
-    with (
-        jax.set_mesh(worker.mesh),
-        _count_pjit_cpp_cache_miss() as count,
-        timing.span("draft.jit_dispatch"),
-    ):
-        ranked, updates, next_decode = worker._ssd_step(
-            runner._model_def,
-            runner._model_state_def,
-            tuple(runner.model_state_leaves),
-            forward,
-            runner.memory_pools,
-            metadata,
-            previous_ranked,
-        )
+    step = worker._ssd_step
+    if hasattr(step, "dispatcher"):
+        with jax.set_mesh(worker.mesh), timing.span("draft.jit_dispatch"):
+            ranked, updates, next_decode = step.dispatcher(
+                forward,
+                runner.memory_pools,
+                metadata,
+                previous_ranked,
+                packed_inputs,
+            )
+        misses = step.dispatcher.last_call_missed
+    else:
+        with (
+            jax.set_mesh(worker.mesh),
+            _count_pjit_cpp_cache_miss() as count,
+            timing.span("draft.jit_dispatch"),
+        ):
+            ranked, updates, next_decode = step(
+                runner._model_def,
+                runner._model_state_def,
+                tuple(runner.model_state_leaves),
+                forward,
+                runner.memory_pools,
+                metadata,
+                previous_ranked,
+                packed_inputs,
+            )
+        misses = count()
     runner.memory_pools.replace_all(updates)
     worker._ssd_step_context = _DraftStepContext(batch, forward, metadata, ranked, next_decode)
     ranked.copy_to_host_async()
-    return ranked, count()
+    return ranked, misses
 
 
 def _limit_draft_execution_batch(worker, max_rows: int) -> None:
@@ -1555,6 +1642,7 @@ class _DraftEngine:
                 **self.stats,
                 "draft_device_metadata_reuses": getattr(self.draft, "_ssd_metadata_reuses", 0),
                 "draft_device_metadata_rebuilds": getattr(self.draft, "_ssd_metadata_rebuilds", 0),
+                "draft_packed_steps": getattr(self.draft, "_ssd_packed_steps", 0),
                 "active_requests": len(self.requests),
                 "queued_candidates": sum(
                     state.active.stream.ahead for state in self.requests.values()
