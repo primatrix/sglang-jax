@@ -785,3 +785,57 @@ def test_scheduler_defers_ssd_stream_output_until_next_verify_submit(monkeypatch
     sched.process_batch_result_decode(batch, result)
     assert ("stream_output", ["r1"]) in events
     assert sched._pending_ssd_postprocess is None
+
+
+def test_update_running_batch_flushes_deferred_ssd_output_before_retract():
+    from sgl_jax.srt.managers.scheduler import Scheduler
+
+    events = []
+
+    class DummyScheduler:
+        _pending_ssd_postprocess = None
+        _flush_pending_ssd_postprocess = Scheduler._flush_pending_ssd_postprocess
+        update_running_batch = Scheduler.update_running_batch
+        tree_cache = None
+        forward_ct = 1
+        new_token_ratio = 0.5
+        server_args = SimpleNamespace(enable_dp_attention=False)
+        standalone_worker = None
+        _comm_backend = None
+
+        def _extend_requests_to_queue(self, reqs, is_retracted=False):
+            events.append(("requeue", is_retracted))
+
+    sched = DummyScheduler()
+    sched._pending_ssd_postprocess = lambda: events.append("flush_deferred_output")
+
+    class DummyBatch:
+        reqs_info = [SimpleNamespace(batch_is_full=False)]
+
+        def batch_size(self):
+            return 1
+
+        def filter_batch(self):
+            pass
+
+        def is_empty(self):
+            return False
+
+        def check_decode_mem(self):
+            return False
+
+        def retract_decode(self, server_args):
+            events.append("retract_decode")
+            return [], 0.6, []
+
+        def prepare_for_decode(self):
+            events.append("prepare_for_decode")
+
+    sched.update_running_batch(DummyBatch())
+    assert events == [
+        "flush_deferred_output",
+        "retract_decode",
+        ("requeue", True),
+        "prepare_for_decode",
+    ]
+    assert sched._pending_ssd_postprocess is None

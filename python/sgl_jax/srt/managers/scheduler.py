@@ -2378,6 +2378,7 @@ class Scheduler(
         if (kv_full_retract_flag := not batch.check_decode_mem()) or (
             TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
         ):
+            self._flush_pending_ssd_postprocess()
             old_ratio = self.new_token_ratio
 
             retracted_reqs, new_token_ratio, reqs_to_abort = batch.retract_decode(self.server_args)

@@ -642,6 +642,9 @@ class SchedulerOutputProcessorMixin:
             self._pending_ssd_postprocess = _deferred_postprocess
             return
 
+        if getattr(self, "_pending_ssd_postprocess", None) is not None:
+            self._flush_pending_ssd_postprocess()
+
         self.stream_output(
             all_reqs,
             batch.return_logprob,

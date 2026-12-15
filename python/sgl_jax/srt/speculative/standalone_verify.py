@@ -270,6 +270,7 @@ def can_use_packed_verify(worker) -> bool:
         runner is not None
         and os.getenv("SGLANG_SSD_FUSED_VERIFY", "0") == "1"
         and os.getenv("SGLANG_SSD_PACKED_VERIFY", "0") == "1"
+        and getattr(runner.server_args, "dp_size", 1) == 1
         and not getattr(runner.server_args, "enable_lora", False)
         and type(runner.attn_backend) is FlashAttention
         and getattr(runner.attn_backend, "swa_index_mapping", None) is None
