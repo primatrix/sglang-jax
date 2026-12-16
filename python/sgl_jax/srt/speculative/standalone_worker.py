@@ -1052,7 +1052,7 @@ class StandaloneWorker:
                         next_limit,
                     )
                     state.outcome_sent_round = state.round_id
-                    if not req_finished and next_limit > 0:
+                    if self._pending_overlap is not None and not req_finished and next_limit > 0:
                         next_cands = (
                             state.candidates[len(tokens_tuple) :]
                             if state.candidates[: len(tokens_tuple)] == tokens_tuple
@@ -1083,9 +1083,10 @@ class StandaloneWorker:
         if early_plan is not None:
             self.stats["ssd_early_plan_sends"] = self.stats.get("ssd_early_plan_sends", 0) + 1
             if timing.enabled():
+                req0 = early_plan.requests[0]
                 timing.event(
                     "target.plan_send",
-                    **timing.identity(early_plan.plans[0].key, early_plan.plans[0].round_id),
+                    **timing.identity(req0.key, req0.round_id),
                     early=True,
                 )
             self.transport.send(early_plan)
