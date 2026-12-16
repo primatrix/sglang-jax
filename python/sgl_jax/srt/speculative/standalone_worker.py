@@ -95,6 +95,8 @@ class _TargetRequest:
     # trims KV. commit() still advances the request state later, but must not
     # send the same round twice.
     outcome_sent_round: int | None = None
+    plan_sent_round: int | None = None
+    plan_sent_candidates: tuple[int, ...] = ()
     round_starts: dict[int, int] = field(default_factory=dict)
     branch_candidates: dict[tuple[int, ...], tuple[int, ...]] = field(default_factory=dict)
 
@@ -790,7 +792,12 @@ class StandaloneWorker:
                         self.stats["ngram_candidates"] += len(ready)
                     candidates.append(ready)
                     if state is not None and self.mode == "ssd":
-                        plans.append(PlanRequest(state.key, state.round_id, tuple(ready)))
+                        ready_tuple = tuple(ready)
+                        if not (
+                            state.plan_sent_round == state.round_id
+                            and state.plan_sent_candidates == ready_tuple
+                        ):
+                            plans.append(PlanRequest(state.key, state.round_id, ready_tuple))
                 if not any(candidates):
                     self._drain_pending_overlap()
                     self.stats["target_only_steps"] += 1
@@ -1021,6 +1028,7 @@ class StandaloneWorker:
         info.seq_lens_sum += committed_count - 1
         req.kv_committed_len = req.kv_allocated_len = keep
         early_command = None
+        early_plan = None
         with self.condition:
             state = self.requests.get(req.rid)
             if state is not None and output_tokens is not None:
@@ -1031,16 +1039,36 @@ class StandaloneWorker:
                 # processing this batch so Draft can start repair/promotion
                 # before the later commit bookkeeping runs.
                 if self.mode == "ssd" and state.outcome_sent_round != state.round_id:
+                    tokens_tuple = tuple(int(token) for token in output_tokens)
+                    next_limit = self._next_candidate_count(req)
+                    req_finished = getattr(req, "finished", lambda: False)()
                     early_command = OutcomeMessage(
                         state.key,
                         state.round_id,
-                        tuple(int(token) for token in output_tokens),
+                        tokens_tuple,
                         state.pending_outcome[0] if state.pending_outcome is not None else None,
                         state.pending_outcome[1] if state.pending_outcome is not None else None,
-                        getattr(req, "finished", lambda: False)(),
-                        self._next_candidate_count(req),
+                        req_finished,
+                        next_limit,
                     )
                     state.outcome_sent_round = state.round_id
+                    if not req_finished and next_limit > 0:
+                        next_cands = (
+                            state.candidates[len(tokens_tuple) :]
+                            if state.candidates[: len(tokens_tuple)] == tokens_tuple
+                            else ()
+                        )
+                        branch = state.branch_candidates.get(tokens_tuple, ())
+                        if len(branch) > len(next_cands):
+                            next_cands = branch
+                        if len(next_cands) >= next_limit:
+                            plan_cands = tuple(next_cands[:next_limit])
+                            next_round = state.round_id + 1
+                            early_plan = PlanBatchRequest(
+                                (PlanRequest(state.key, next_round, plan_cands),)
+                            )
+                            state.plan_sent_round = next_round
+                            state.plan_sent_candidates = plan_cands
             self.stats["accepted_candidates"] += min(committed_count, accepted_count)
         if early_command is not None:
             self.stats["ssd_early_outcome_sends"] += 1
@@ -1052,6 +1080,15 @@ class StandaloneWorker:
                     bonus=early_command.recovery_token,
                 )
             self.transport.send(early_command)
+        if early_plan is not None:
+            self.stats["ssd_early_plan_sends"] = self.stats.get("ssd_early_plan_sends", 0) + 1
+            if timing.enabled():
+                timing.event(
+                    "target.plan_send",
+                    **timing.identity(early_plan.plans[0].key, early_plan.plans[0].round_id),
+                    early=True,
+                )
+            self.transport.send(early_plan)
 
     def profile_draft(
         self,

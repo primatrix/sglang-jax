@@ -151,22 +151,29 @@ def _worker_batch(
         cache_loc[offset : offset + size : page_size] = page_starts
         offset += size
 
+    if decode:
+        input_ids = _pad(np.array([ids[0] for ids in tokens], dtype=np.int32), num_tokens)
+        positions = _pad(starts, num_tokens)
+    else:
+        input_ids = _pad(np.concatenate(tokens), num_tokens)
+        positions = _pad(
+            np.concatenate(
+                [np.arange(start, end) for start, end in zip(starts, ends, strict=True)]
+            ),
+            num_tokens,
+        )
+
     return ModelWorkerBatch(
         bid=bid,
         forward_mode=ForwardMode.DECODE if decode else ForwardMode.EXTEND,
-        input_ids=_pad(np.concatenate(tokens), num_tokens),
+        input_ids=input_ids,
         real_input_ids_len=count,
         seq_lens=_pad(ends, batch_size),
         out_cache_loc=_pad(slots, num_tokens, -1),
         req_pool_indices=_pad(rows, batch_size),
         # Draft and verify forwards request logits directly and skip sampling.
         sampling_info=None,  # type: ignore[arg-type]
-        positions=_pad(
-            np.concatenate(
-                [np.arange(start, end) for start, end in zip(starts, ends, strict=True)]
-            ),
-            num_tokens,
-        ),
+        positions=positions,
         cache_loc=cache_loc,
         return_logprob=False,
         return_output_logprob_only=False,
@@ -355,9 +362,6 @@ def _predict_step_async(worker, batch, previous_ranked=None, page_copy_pairs=Non
     return _dispatch_draft_step(worker, batch, forward, metadata, previous_ranked)
 
 
-_DEFAULT_PREDICT_STEP_ASYNC = _predict_step_async
-
-
 def _dispatch_draft_step(
     worker, batch, forward, metadata, previous_ranked, packed_inputs=None, page_copy_pairs=None
 ):
@@ -399,104 +403,6 @@ def _dispatch_draft_step(
     worker._ssd_step_context = _DraftStepContext(batch, forward, metadata, ranked, next_decode)
     ranked.copy_to_host_async()
     return ranked, misses
-
-
-@partial(jax.profiler.annotate_function, name="standalone/ssd/draft/submit_multi_step")
-def _predict_multi_step_async(worker, batch, num_steps: int, page_copy_pairs=None):
-    """Dispatch ``num_steps`` fused intra-page Draft decode steps in a single JIT."""
-    from sgl_jax.srt.layers.attention.flashattention_backend import FlashAttention
-    from sgl_jax.srt.speculative.draft_extend_fused import (
-        _make_forward_batch,
-        _prepare_logits_metadata,
-    )
-    from sgl_jax.srt.speculative.standalone_verify import prepare_cached_verify
-
-    runner = worker.model_runner
-    if type(runner.attn_backend) is FlashAttention:
-        with timing.span("draft.prepare_packed_metadata"):
-            prepared, options = prepare_cached_verify(worker, batch, packed=True)
-        if "packed_inputs" in options:
-            worker._ssd_packed_steps = getattr(worker, "_ssd_packed_steps", 0) + 1
-            return _dispatch_draft_multi_step(
-                worker,
-                batch,
-                prepared.forward_batch,
-                options["logits_metadata"],
-                num_steps,
-                packed_inputs=options["packed_inputs"],
-                page_copy_pairs=page_copy_pairs,
-            )
-    prepare_metadata = (
-        getattr(runner.attn_backend, "get_eagle_base_metadata", None)
-        or runner.attn_backend.get_forward_metadata
-    )
-    runner.attn_backend.forward_metadata = prepare_metadata(batch)
-    forward = _make_forward_batch(batch, runner)
-    forward.attn_backend = copy.copy(runner.attn_backend)
-    metadata = _prepare_logits_metadata(batch, worker.mesh, include_accept_lens=False)
-    worker._ssd_metadata_rebuilds = getattr(worker, "_ssd_metadata_rebuilds", 0) + 1
-    return _dispatch_draft_multi_step(
-        worker,
-        batch,
-        forward,
-        metadata,
-        num_steps,
-        packed_inputs=None,
-        page_copy_pairs=page_copy_pairs,
-    )
-
-
-def _dispatch_draft_multi_step(
-    worker,
-    batch,
-    forward,
-    metadata,
-    num_steps: int,
-    packed_inputs=None,
-    page_copy_pairs=None,
-):
-    from sgl_jax.srt.model_executor.aot_dispatch import (
-        decode_no_sc_gather_compiler_options_fn,
-    )
-    from sgl_jax.srt.speculative.draft_extend_fused import (
-        _build_standalone_draft_multi_step,
-        _prepare_device_array,
-    )
-    from sgl_jax.srt.speculative.standalone_verify import _AotStep
-
-    runner = worker.model_runner
-    previous_ranked = _prepare_device_array(
-        np.stack([batch.input_ids, np.zeros_like(batch.input_ids)], axis=1),
-        NamedSharding(worker.mesh, P("data", None)),
-    )
-    multi_steps = getattr(worker, "_ssd_multi_steps", None)
-    if multi_steps is None:
-        multi_steps = worker._ssd_multi_steps = {}
-    step = multi_steps.get(num_steps)
-    if step is None:
-        fn = _build_standalone_draft_multi_step(
-            lambda logits: _draft_topk(logits, worker.mesh, 2), num_steps
-        )
-        step = multi_steps[num_steps] = _AotStep(
-            fn,
-            worker,
-            f"ssd-draft-multi-step-{num_steps}",
-            compiler_options_fn=decode_no_sc_gather_compiler_options_fn(),
-        )
-    with jax.set_mesh(worker.mesh), timing.span("draft.jit_dispatch"):
-        ranked_steps, updates = step.dispatcher(
-            forward,
-            runner.memory_pools,
-            metadata,
-            previous_ranked,
-            packed_inputs,
-            page_copy_pairs,
-        )
-    misses = step.dispatcher.last_call_missed
-    runner.memory_pools.replace_all(updates)
-    worker._ssd_step_context = None
-    ranked_steps.copy_to_host_async()
-    return ranked_steps, misses
 
 
 def _limit_draft_execution_batch(worker, max_rows: int) -> None:
@@ -1309,142 +1215,6 @@ class _DraftEngine:
                 if self.requests.get(request_key) is state:
                     self.commit(request_key, *outcome)
 
-    def _try_run_fused_multi_step(
-        self,
-        selected: list[DraftSelection],
-        work: ModelWorkerBatch,
-        page_copy_pairs,
-        started: float,
-        timing_rows,
-    ) -> bool:
-        """Execute ``draft_tokens`` intra-page decode steps in one fused JIT.
-
-        Fusing exactly ``draft_tokens`` steps (3) rather than ``draft_tokens + 1``
-        publishes all 4 branches to Target ~1.7 ms earlier—well before Target's
-        7.85 ms verify finishes—so Target can enqueue Overlap-1 back-to-back.
-        The optional bonus step (step 3) then runs only if no Target outcome has
-        arrived yet, preventing deferred outcomes and active-path repairs.
-        """
-        num_steps = self.draft_tokens
-        page_size = self.draft_allocator.page_size
-        if (
-            _predict_step_async is not _DEFAULT_PREDICT_STEP_ASYNC
-            or not hasattr(self.draft, "model_runner")
-            or num_steps < 2
-            or not work.forward_mode.is_decode()
-            or page_size <= 1
-        ):
-            return False
-        with self.condition:
-            selected_nodes = {item[2] for item in selected}
-            if any(
-                state.active not in selected_nodes
-                and not state.active.failed
-                and state.active.stream.ahead < self.draft_tokens
-                and len(state.active.stream.committed) + state.active.stream.ahead - 1
-                < self.draft.max_req_len
-                for state in self.requests.values()
-            ):
-                return False
-            for request_key, state, node, end, position in selected:
-                limit = self._candidate_limit(state, node)
-                pos0 = len(node.processed) - 1
-                if (
-                    self.stopping
-                    or self.requests.get(request_key) is not state
-                    or node not in state.nodes()
-                    or end != position
-                    or position != len(node.stream.committed) + node.stream.ahead
-                    or node.stream.ahead + num_steps > limit
-                    or end + num_steps - 1 > self.draft.max_req_len
-                    or pos0 < 0
-                    or (pos0 // page_size) != ((pos0 + num_steps - 1) // page_size)
-                ):
-                    return False
-
-        nodes = [item[2] for item in selected]
-        extra = num_steps - 1
-        reserve_starts = np.array([len(node.processed) for node in nodes], dtype=np.int32)
-        extra_slots = self.draft_kv.reserve(nodes, [extra] * len(nodes))
-        if extra_slots is None:
-            self.stats["draft_prepare_kv_pressure"] += 1
-            return False
-        base_slots = np.asarray(work.out_cache_loc[: len(nodes)], dtype=np.int32)
-        expected = base_slots[:, None] + np.arange(1, num_steps, dtype=np.int32)[None, :]
-        if not np.array_equal(extra_slots.reshape(len(nodes), extra), expected):
-            self.draft_kv.cancel(nodes, reserve_starts, [extra] * len(nodes))
-            return False
-
-        pending = None
-        try:
-            with timing.span("draft.submit", rows=timing_rows):
-                pending, misses = _predict_multi_step_async(
-                    self.draft, work, num_steps, page_copy_pairs=page_copy_pairs
-                )
-            with jax.profiler.TraceAnnotation("standalone/ssd/draft/collect_multi_step"):
-                self.producer_phase = "collect"
-                with timing.span("draft.collect", rows=timing_rows):
-                    all_predictions = np.asarray(jax.device_get(pending))
-        except Exception:
-            if pending is not None:
-                jax.block_until_ready(pending)
-            else:
-                self.draft_kv.cancel(nodes, reserve_starts, [extra] * len(nodes))
-            raise
-
-        last_selected = selected
-        for step_idx in range(num_steps):
-            if step_idx > 0:
-                prev_preds = all_predictions[step_idx - 1]
-                for row_idx, node in enumerate(nodes):
-                    node.processed.append(int(prev_preds[row_idx, 0]))
-            last_selected = [
-                (k, s, n, end + step_idx, pos + step_idx) for k, s, n, end, pos in selected
-            ]
-            self._accept_step(
-                last_selected,
-                all_predictions[step_idx],
-                misses if step_idx == 0 else 0,
-                started,
-            )
-        self.stats["draft_fused_multi_steps"] += 1
-
-        # Immediately launch the optional 1-step bonus prediction only if no
-        # Target outcome arrived while the 3-step fused kernel was running.
-        with self.condition:
-            has_deferred = any(
-                state.deferred_outcome is not None for _k, state, *_ in last_selected
-            )
-        if not has_deferred:
-            bonus_prep = self._prepare_next_decode(last_selected, None)
-            if bonus_prep is not None:
-                bonus_nodes = bonus_prep.nodes
-                bonus_src = bonus_prep.source_indices
-                last_preds = all_predictions[num_steps - 1]
-                bonus_tokens = [int(last_preds[int(src), 0]) for src in bonus_src]
-                bonus_prep.work.input_ids[: len(bonus_nodes)] = bonus_tokens
-                bonus_timing_rows = self._timing_rows(bonus_prep.selected)
-                bonus_pending = None
-                try:
-                    with timing.span("draft.submit", rows=bonus_timing_rows):
-                        bonus_pending, bonus_misses = _predict_step_async(
-                            self.draft, bonus_prep.work
-                        )
-                    for node, tok in zip(bonus_nodes, bonus_tokens, strict=True):
-                        node.processed.append(tok)
-                    with timing.span("draft.collect", rows=bonus_timing_rows):
-                        bonus_preds = np.asarray(jax.device_get(bonus_pending))
-                except Exception:
-                    if bonus_pending is not None:
-                        jax.block_until_ready(bonus_pending)
-                    else:
-                        bonus_prep.cancel(self.draft_kv)
-                    raise
-                self._accept_step(bonus_prep.selected, bonus_preds, bonus_misses, started)
-
-        self._last_collect_ts = time.perf_counter()
-        return True
-
     def _run_split_steps_impl(
         self, selected: list[DraftSelection], work: ModelWorkerBatch, page_copy_pairs=None
     ) -> None:
@@ -1470,8 +1240,6 @@ class _DraftEngine:
                 self.stats["draft_restart_extend"] += 1
         self.producer_phase = "forward"
         timing_rows = self._timing_rows(selected)
-        if self._try_run_fused_multi_step(selected, work, page_copy_pairs, started, timing_rows):
-            return
         with timing.span("draft.submit", rows=timing_rows):
             if page_copy_pairs is not None:
                 pending, misses = _predict_step_async(

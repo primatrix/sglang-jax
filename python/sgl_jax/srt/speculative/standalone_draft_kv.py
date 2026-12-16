@@ -40,13 +40,17 @@ class DraftKV:
             source = source.source
         if source is not None:
             prefix = node.stream.committed + list(node.stream.candidates)
-            common = 0
             # Recompute the last input to recover its logits. Shared complete
             # pages are read-only; a partial tail is replayed into private KV.
-            for old, new in zip(source.processed, prefix[:-1]):
-                if old != new:
-                    break
-                common += 1
+            limit = min(len(source.processed), max(0, len(prefix) - 1))
+            if limit > 0 and source.processed[:limit] == prefix[:limit]:
+                common = limit
+            else:
+                common = 0
+                for old, new in zip(source.processed, prefix[:-1]):
+                    if old != new:
+                        break
+                    common += 1
             size = self.allocator.page_size
             keep = common // size * size
             slots = self.pool.req_to_token[source.req_pool_idx, :keep]
