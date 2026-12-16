@@ -1118,20 +1118,20 @@ def _build_standalone_draft_step(candidate_ranker):
             with jax.named_scope("fused_copy_private_pages"):
                 sources = page_copy_pairs[0]
                 destinations = page_copy_pairs[1]
-                num_pairs = page_copy_pairs.shape[1]
                 kv_pool = memory_pools.token_to_kv_pool
-                new_kv = []
-                for buffer in kv_pool.kv_buffer:
-                    updated = buffer
-                    for pair_idx in range(num_pairs):
-                        src_page = jax.lax.dynamic_index_in_dim(
-                            buffer, sources[pair_idx], axis=0, keepdims=True
-                        )
-                        updated = jax.lax.dynamic_update_index_in_dim(
-                            updated, src_page, destinations[pair_idx], axis=0
-                        )
-                    new_kv.append(updated)
-                kv_pool.kv_buffer = new_kv
+                kv_pool.kv_buffer = [
+                    buffer.at[destinations].set(
+                        buffer.at[sources].get(
+                            out_sharding=NamedSharding(
+                                jax.typeof(buffer).sharding.mesh,
+                                P(None, *jax.typeof(buffer).sharding.spec[1:]),
+                            ),
+                        ),
+                        out_sharding=jax.typeof(buffer).sharding,
+                        indices_are_sorted=True,
+                    )
+                    for buffer in kv_pool.kv_buffer
+                ]
         if packed_inputs is not None:
             forward_batch, logits_metadata = _unpack_standalone_verify(
                 forward_batch, logits_metadata, packed_inputs
