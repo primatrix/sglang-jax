@@ -290,7 +290,9 @@ def _precompile_draft_compaction(worker) -> int:
 
 
 @partial(jax.profiler.annotate_function, name="standalone/ssd/draft/submit_step")
-def _predict_step_async(worker, batch, previous_ranked=None, page_copy_pairs=None):
+def _predict_step_async(
+    worker, batch, previous_ranked=None, page_copy_pairs=None, direct_packed=None
+):
     """Dispatch one Draft forward, optionally consuming a device token/metadata future."""
     from sgl_jax.srt.layers.attention.flashattention_backend import FlashAttention
     from sgl_jax.srt.speculative.draft_extend_fused import (
@@ -314,6 +316,18 @@ def _predict_step_async(worker, batch, previous_ranked=None, page_copy_pairs=Non
         worker._ssd_metadata_reuses = getattr(worker, "_ssd_metadata_reuses", 0) + 1
         return _dispatch_draft_step(
             worker, batch, context.forward, context.logits, previous_ranked, context.next_decode
+        )
+    if direct_packed is not None:
+        prepared, _, logits_metadata, packed_inputs = direct_packed
+        worker._ssd_packed_steps = getattr(worker, "_ssd_packed_steps", 0) + 1
+        return _dispatch_draft_step(
+            worker,
+            batch,
+            prepared.forward_batch,
+            logits_metadata,
+            previous_ranked,
+            packed_inputs,
+            page_copy_pairs=page_copy_pairs,
         )
     if type(runner.attn_backend) is FlashAttention:
         with timing.span("draft.prepare_packed_metadata"):
@@ -1209,6 +1223,7 @@ class _DraftEngine:
         work: ModelWorkerBatch,
         page_copy_pairs=None,
         deferred_dead: set[DraftNode] | None = None,
+        direct_packed=None,
     ) -> None:
         """Run a Draft cohort behind an outcome fence."""
         state_keys = {}
@@ -1220,7 +1235,11 @@ class _DraftEngine:
                 state.inflight_cohorts += 1
         try:
             self._run_split_steps_impl(
-                selected, work, page_copy_pairs=page_copy_pairs, deferred_dead=deferred_dead
+                selected,
+                work,
+                page_copy_pairs=page_copy_pairs,
+                deferred_dead=deferred_dead,
+                direct_packed=direct_packed,
             )
         finally:
             deferred = []
@@ -1245,6 +1264,7 @@ class _DraftEngine:
         work: ModelWorkerBatch,
         page_copy_pairs=None,
         deferred_dead: set[DraftNode] | None = None,
+        direct_packed=None,
     ) -> None:
         """Queue at most one continuation while collecting/publishing the current step.
 
@@ -1269,10 +1289,13 @@ class _DraftEngine:
         self.producer_phase = "forward"
         timing_rows = self._timing_rows(selected)
         with timing.span("draft.submit", rows=timing_rows):
-            if page_copy_pairs is not None:
-                pending, misses = _predict_step_async(
-                    self.draft, work, page_copy_pairs=page_copy_pairs
-                )
+            if page_copy_pairs is not None or direct_packed is not None:
+                kwargs = {}
+                if page_copy_pairs is not None:
+                    kwargs["page_copy_pairs"] = page_copy_pairs
+                if direct_packed is not None:
+                    kwargs["direct_packed"] = direct_packed
+                pending, misses = _predict_step_async(self.draft, work, **kwargs)
             else:
                 pending, misses = _predict_step_async(self.draft, work)
         if deferred_dead:
@@ -1523,20 +1546,32 @@ class _DraftEngine:
                             bucket = 1 << (len(copies) - 1).bit_length()
                             pairs = np.asarray(copies, dtype=np.int32)
                             pairs = pairs[np.argsort(pairs[:, 1], kind="stable")]
-                            padded = np.pad(
-                                pairs,
-                                ((0, bucket - len(pairs)), (0, 0)),
-                                constant_values=0,
-                            )
-                            pairs_host = np.ascontiguousarray(padded.T)
+                            if (
+                                len(pairs) == bucket
+                                and np.all(pairs[:, 0] == pairs[0, 0])
+                                and (bucket == 1 or np.all(np.diff(pairs[:, 1]) > 0))
+                            ):
+                                pairs_host = np.empty(1 + bucket, dtype=np.int32)
+                                pairs_host[0] = pairs[0, 0]
+                                pairs_host[1:] = pairs[:, 1]
+                            else:
+                                padded = np.pad(
+                                    pairs,
+                                    ((0, bucket - len(pairs)), (0, 0)),
+                                    constant_values=0,
+                                )
+                                pairs_host = np.ascontiguousarray(padded.T)
                             sharding = getattr(self.draft, "_ssd_page_copy_sharding", None)
                             if sharding is None:
                                 sharding = self.draft._ssd_page_copy_sharding = NamedSharding(
                                     self.draft.mesh, P()
                                 )
-                            fast_meta = getattr(self.draft, "_ssd_page_copy_put_meta", None)
-                            if fast_meta is not None and fast_meta[0] == pairs_host.shape:
-                                _, aval, devs, n_devs = fast_meta
+                            fast_metas = getattr(self.draft, "_ssd_page_copy_put_metas", None)
+                            if fast_metas is None:
+                                fast_metas = self.draft._ssd_page_copy_put_metas = {}
+                            fast_meta = fast_metas.get(pairs_host.shape)
+                            if fast_meta is not None:
+                                aval, devs, n_devs = fast_meta
                                 page_copy_pairs = _xc.batched_device_put(
                                     aval, sharding, [pairs_host] * n_devs, devs
                                 )
@@ -1544,8 +1579,7 @@ class _DraftEngine:
                                 page_copy_pairs = jax.device_put(pairs_host, sharding)
                                 if len(self.draft.mesh.local_devices) == self.draft.mesh.size:
                                     devs = list(self.draft.mesh.local_devices)
-                                    self.draft._ssd_page_copy_put_meta = (
-                                        pairs_host.shape,
+                                    fast_metas[pairs_host.shape] = (
                                         page_copy_pairs.aval,
                                         devs,
                                         len(devs),
@@ -1569,18 +1603,68 @@ class _DraftEngine:
                     if slots is None:
                         raise RuntimeError("Draft KV exhausted")
                     rows = np.array([node.req_pool_idx for node in nodes], dtype=np.int32)
-                    work = _worker_batch(
-                        self.draft,
-                        0,
-                        rows,
-                        starts,
-                        inputs,
-                        slots,
-                        decode=all(len(ids) == 1 for ids in inputs),
-                        allocated_ends=[len(node.processed) for node in nodes],
-                    )
+                    is_decode = all(len(ids) == 1 for ids in inputs)
+                    direct_packed = None
+                    if is_decode:
+                        cache = getattr(self.draft, "_standalone_verify_metadata_cache", None)
+                        if cache is not None:
+                            direct_packed = cache.prepare_packed_target_direct(
+                                self.draft,
+                                rows,
+                                starts,
+                                np.ones(len(rows), dtype=np.int32),
+                                inputs,
+                                slots,
+                                None,
+                            )
+                    if direct_packed is not None:
+                        _, bs_buckets, _ = self.draft.get_precompile_paddings()
+                        batch_size, _ = pad_to_bucket(len(rows), bs_buckets)
+                        work = ModelWorkerBatch(
+                            bid=0,
+                            forward_mode=ForwardMode.DECODE,
+                            input_ids=_pad(
+                                np.array([ids[0] for ids in inputs], dtype=np.int32), batch_size
+                            ),
+                            real_input_ids_len=len(rows),
+                            seq_lens=_pad(starts + 1, batch_size),
+                            out_cache_loc=_pad(slots, batch_size, -1),
+                            req_pool_indices=_pad(rows, batch_size),
+                            sampling_info=None,  # type: ignore[arg-type]
+                            positions=_pad(starts, batch_size),
+                            cache_loc=np.empty(0, dtype=np.int32),
+                            return_logprob=False,
+                            return_output_logprob_only=False,
+                            top_logprobs_nums=None,
+                            token_ids_logprobs=None,
+                            extend_seq_lens=None,
+                            extend_prefix_lens=None,
+                            extend_logprob_start_lens=None,
+                            extend_input_logprob_token_ids=None,
+                            logits_indices=None,
+                            real_bs=len(rows),
+                            real_bs_per_dp=[len(rows)],
+                            logits_indices_selector=np.arange(len(rows), dtype=np.int32),
+                            per_dp_bs_size=batch_size,
+                            capture_hidden_mode=CaptureHiddenMode.NULL,
+                        )
+                    else:
+                        work = _worker_batch(
+                            self.draft,
+                            0,
+                            rows,
+                            starts,
+                            inputs,
+                            slots,
+                            decode=is_decode,
+                            allocated_ends=[len(node.processed) for node in nodes],
+                        )
                 self._run_split_steps(
-                    selected, work, page_copy_pairs=page_copy_pairs, deferred_dead=deferred_dead
+                    selected,
+                    work,
+                    page_copy_pairs=page_copy_pairs,
+                    deferred_dead=deferred_dead,
+                    direct_packed=direct_packed,
                 )
             except Exception:
                 if deferred_dead:

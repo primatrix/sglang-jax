@@ -278,9 +278,8 @@ class AotDispatcher:
                 packed_pos,
                 xla_exec,
                 out_handlers,
-                call_bufs,
-                template_bufs,
-                template_positions,
+                fast_bufs,
+                none_kv,
             ) = fast
             kv_list = kv_pool.kv_buffer
             if (
@@ -304,15 +303,13 @@ class AotDispatcher:
                 and kv_list[0].shape == exp_kv_shape
             ):
                 self.last_call_missed = 0
-                for pos, buf in zip(template_positions, template_bufs):
-                    call_bufs[pos] = buf
-                call_bufs[kv_start:kv_end] = kv_list
-                call_bufs[packed_pos] = packed_inputs
+                fast_bufs[kv_start:kv_end] = kv_list
+                fast_bufs[packed_pos] = packed_inputs
                 try:
-                    results = xla_exec.execute_sharded(call_bufs)
+                    results = xla_exec.execute_sharded(fast_bufs)
                 finally:
-                    call_bufs[kv_start:kv_end] = [None] * kv_len
-                    call_bufs[packed_pos] = None
+                    fast_bufs[kv_start:kv_end] = none_kv
+                    fast_bufs[packed_pos] = None
                 out_flat = results.consume_with_handlers(out_handlers)
                 return out_flat[0], out_flat[1:]
 
@@ -348,12 +345,11 @@ class AotDispatcher:
                 extra_positions,
                 xla_exec,
                 out_handlers,
-                call_bufs,
-                template_bufs,
-                template_positions,
+                fast_bufs,
+                none_kv,
             ) = fast
             kv_list = kv_pool.kv_buffer
-            extras = (packed_base, prev_predictions, branch_table)
+            s0, s1, s2 = exp_specs
             if (
                 id(forward_batch) == exp_fwd_id
                 and id(logits_metadata) == exp_logits_id
@@ -364,28 +360,38 @@ class AotDispatcher:
                     kv_list[0].sharding is exp_kv_sharding or kv_list[0].sharding == exp_kv_sharding
                 )
                 and kv_list[0].shape == exp_kv_shape
-                and all(
-                    isinstance(arr, _xc.ArrayImpl)
-                    and arr.shape == spec[0]
-                    and arr.dtype == spec[1]
-                    and arr.weak_type == spec[2]
-                    and (arr.sharding is spec[3] or arr.sharding == spec[3])
-                    and (spec[4] is None or arr.format.layout == spec[4])
-                    for arr, spec in zip(extras, exp_specs)
-                )
+                and isinstance(packed_base, _xc.ArrayImpl)
+                and packed_base.shape == s0[0]
+                and packed_base.dtype == s0[1]
+                and packed_base.weak_type == s0[2]
+                and (packed_base.sharding is s0[3] or packed_base.sharding == s0[3])
+                and (s0[4] is None or packed_base.format.layout == s0[4])
+                and isinstance(prev_predictions, _xc.ArrayImpl)
+                and prev_predictions.shape == s1[0]
+                and prev_predictions.dtype == s1[1]
+                and prev_predictions.weak_type == s1[2]
+                and (prev_predictions.sharding is s1[3] or prev_predictions.sharding == s1[3])
+                and (s1[4] is None or prev_predictions.format.layout == s1[4])
+                and isinstance(branch_table, _xc.ArrayImpl)
+                and branch_table.shape == s2[0]
+                and branch_table.dtype == s2[1]
+                and branch_table.weak_type == s2[2]
+                and (branch_table.sharding is s2[3] or branch_table.sharding == s2[3])
+                and (s2[4] is None or branch_table.format.layout == s2[4])
             ):
                 self.last_call_missed = 0
-                for pos, buf in zip(template_positions, template_bufs):
-                    call_bufs[pos] = buf
-                call_bufs[kv_start:kv_end] = kv_list
-                for pos, arr in zip(extra_positions, extras):
-                    call_bufs[pos] = arr
+                p0, p1, p2 = extra_positions
+                fast_bufs[kv_start:kv_end] = kv_list
+                fast_bufs[p0] = packed_base
+                fast_bufs[p1] = prev_predictions
+                fast_bufs[p2] = branch_table
                 try:
-                    results = xla_exec.execute_sharded(call_bufs)
+                    results = xla_exec.execute_sharded(fast_bufs)
                 finally:
-                    call_bufs[kv_start:kv_end] = [None] * kv_len
-                    for pos in extra_positions:
-                        call_bufs[pos] = None
+                    fast_bufs[kv_start:kv_end] = none_kv
+                    fast_bufs[p0] = None
+                    fast_bufs[p1] = None
+                    fast_bufs[p2] = None
                 out_flat = results.consume_with_handlers(out_handlers)
                 return out_flat[0], out_flat[1:]
 
@@ -504,6 +510,9 @@ class AotDispatcher:
             if arr.sharding != dyn_shardings[j]:
                 return
             exp_specs.append((arr.shape, arr.dtype, arr.weak_type, arr.sharding, dyn_layouts[j]))
+        fast_bufs = list(call_bufs)
+        for pos, buf in zip(template_positions, template_bufs):
+            fast_bufs[pos] = buf
         self._packed_target_overlap_fast = (
             id(forward_batch),
             id(logits_metadata),
@@ -518,9 +527,8 @@ class AotDispatcher:
             tuple(extra_positions),
             xla_exec,
             out_handlers,
-            call_bufs,
-            tuple(template_bufs),
-            tuple(template_positions),
+            fast_bufs,
+            [None] * len(kv_list),
         )
 
     def call_packed_draft_step(
@@ -549,9 +557,8 @@ class AotDispatcher:
                 extra_positions,
                 xla_exec,
                 out_handlers,
-                call_bufs,
-                template_bufs,
-                template_positions,
+                fast_bufs,
+                none_kv,
             ) = fast
             kv_list = kv_pool.kv_buffer
             extras = (
@@ -578,17 +585,15 @@ class AotDispatcher:
                 )
             ):
                 self.last_call_missed = 0
-                for pos, buf in zip(template_positions, template_bufs):
-                    call_bufs[pos] = buf
-                call_bufs[kv_start:kv_end] = kv_list
+                fast_bufs[kv_start:kv_end] = kv_list
                 for pos, arr in zip(extra_positions, extras):
-                    call_bufs[pos] = arr
+                    fast_bufs[pos] = arr
                 try:
-                    results = xla_exec.execute_sharded(call_bufs)
+                    results = xla_exec.execute_sharded(fast_bufs)
                 finally:
-                    call_bufs[kv_start:kv_end] = [None] * kv_len
+                    fast_bufs[kv_start:kv_end] = none_kv
                     for pos in extra_positions:
-                        call_bufs[pos] = None
+                        fast_bufs[pos] = None
                 out_flat = results.consume_with_handlers(out_handlers)
                 return out_flat[0], out_flat[1:-1], out_flat[-1]
 
@@ -725,6 +730,9 @@ class AotDispatcher:
             if arr.sharding != dyn_shardings[j]:
                 return
             exp_specs.append((arr.shape, arr.dtype, arr.weak_type, arr.sharding, dyn_layouts[j]))
+        fast_bufs = list(call_bufs)
+        for pos, buf in zip(template_positions, template_bufs):
+            fast_bufs[pos] = buf
         self._packed_draft_fast[fast_key] = (
             id(memory_pools),
             tuple(exp_specs),
@@ -737,9 +745,8 @@ class AotDispatcher:
             tuple(extra_positions),
             xla_exec,
             out_handlers,
-            call_bufs,
-            tuple(template_bufs),
-            tuple(template_positions),
+            fast_bufs,
+            [None] * len(kv_list),
         )
 
     def _try_capture_packed_target_fast(
@@ -818,6 +825,9 @@ class AotDispatcher:
             return
         if packed_inputs.sharding != dyn_shardings[packed_j]:
             return
+        fast_bufs = list(call_bufs)
+        for pos, buf in zip(template_positions, template_bufs):
+            fast_bufs[pos] = buf
         self._packed_target_fast = [
             id(forward_batch),
             id(logits_metadata),
@@ -836,9 +846,8 @@ class AotDispatcher:
             packed_pos,
             xla_exec,
             out_handlers,
-            call_bufs,
-            tuple(template_bufs),
-            tuple(template_positions),
+            fast_bufs,
+            [None] * len(kv_list),
         ]
 
     def _compile_and_first_call(self, key, dyn_args):
