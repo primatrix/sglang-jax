@@ -847,6 +847,7 @@ class StandaloneWorker:
 
             if overlap_hit:
                 assert pending is not None
+                _send_plans()
                 row0 = int(rows[0])
                 s_cur = int(starts[0])
                 used_slots = pending.slot_table[acc_prev : acc_prev + pending.width]

@@ -90,15 +90,27 @@ class DraftKV:
         count = int(widths.sum())
         if (
             isinstance(self.allocator, PagedTokenToKVPoolAllocator)
-            and np.all(widths == 1)
-            and np.all(starts % size != 0)
+            and np.all(starts > 0)
+            and np.all((starts - 1) // size == (starts + widths - 1) // size)
         ):
             # These slots already belong to private partial pages. No page
-            # allocation or reference-count changes are needed for this step.
+            # allocation or reference-count changes are needed.
             rows = np.asarray([node.req_pool_idx for node in nodes], dtype=np.int32)
-            slots = self.pool.req_to_token[rows, starts - 1] + 1
-            self.pool.write((rows, starts), slots)
-            return slots
+            base_slots = self.pool.req_to_token[rows, starts - 1]
+            if np.all(widths == 1):
+                slots = base_slots + 1
+                self.pool.write((rows, starts), slots)
+                return slots
+            out = np.empty(count, dtype=np.int32)
+            offset = 0
+            for row, start, width, base in zip(
+                rows.tolist(), starts.tolist(), widths.tolist(), base_slots.tolist(), strict=True
+            ):
+                owned = np.arange(base + 1, base + 1 + width, dtype=np.int32)
+                self.pool.write((row, slice(start, start + width)), owned)
+                out[offset : offset + width] = owned
+                offset += width
+            return out
         if size == 1:
             slots = self.allocator.alloc(count)
         else:

@@ -1211,6 +1211,117 @@ def _build_standalone_draft_step(candidate_ranker):
     return standalone_draft_step
 
 
+def _build_standalone_draft_multi_step(candidate_ranker, num_steps: int):
+    """Fuse ``num_steps`` consecutive intra-page SSD Draft decode steps into one JIT.
+
+    Eliminates per-step Python dispatch and D2H synchronization round trips while
+    keeping KV updates and optional private page copies inside the same XLA program.
+    """
+    import copy
+
+    @partial(jax.jit, donate_argnames=["memory_pools"], static_argnames=["model_state_def"])
+    @jax.named_scope("standalone/ssd/draft/multi_step")
+    def standalone_draft_multi_step(
+        model_def,
+        model_state_def,
+        model_leaves,
+        forward_batch,
+        memory_pools,
+        logits_metadata,
+        previous_ranked,
+        packed_inputs=None,
+        page_copy_pairs=None,
+    ):
+        if page_copy_pairs is not None:
+            with jax.named_scope("fused_copy_private_pages"):
+                sources = page_copy_pairs[0]
+                destinations = page_copy_pairs[1]
+                kv_pool = memory_pools.token_to_kv_pool
+                kv_pool.kv_buffer = [
+                    buffer.at[destinations].set(
+                        buffer.at[sources].get(
+                            out_sharding=NamedSharding(
+                                jax.typeof(buffer).sharding.mesh,
+                                P(None, *jax.typeof(buffer).sharding.spec[1:]),
+                            ),
+                        ),
+                        out_sharding=jax.typeof(buffer).sharding,
+                        indices_are_sorted=True,
+                    )
+                    for buffer in kv_pool.kv_buffer
+                ]
+        if packed_inputs is not None:
+            forward_batch, logits_metadata = _unpack_standalone_verify(
+                forward_batch, logits_metadata, packed_inputs
+            )
+        else:
+            forward_batch = copy.copy(forward_batch)
+            forward_batch.attn_backend = copy.copy(forward_batch.attn_backend)
+
+        state = jax.tree_util.tree_unflatten(model_state_def, model_leaves)
+        model = nnx.merge(model_def, state)
+        backend = forward_batch.attn_backend
+        base_metadata = getattr(backend, "forward_metadata", None)
+        input_sharding = jax.typeof(forward_batch.input_ids).sharding
+        pos_sharding = jax.typeof(forward_batch.positions).sharding
+        seq_sharding = jax.typeof(forward_batch.seq_lens).sharding
+        slot_sharding = jax.typeof(forward_batch.out_cache_loc).sharding
+
+        if previous_ranked is not None:
+            with jax.named_scope("device_token_handoff"):
+                forward_batch.input_ids = jax.sharding.reshard(
+                    jnp.where(forward_batch.seq_lens > 0, previous_ranked[:, 0], 0),
+                    input_sharding,
+                )
+
+        ranked_steps = []
+        updates = None
+        ranked = None
+        for step_idx in range(num_steps):
+            with jax.named_scope(f"decode_step_{step_idx}"):
+                if step_idx == 0:
+                    if packed_inputs is None and base_metadata is not None:
+                        backend.forward_metadata = _make_eagle3_decode_metadata(
+                            base_metadata,
+                            forward_batch.seq_lens,
+                            forward_batch.seq_lens,
+                            page_size=backend.page_size,
+                            dp_size=1,
+                        )
+                else:
+                    assert ranked is not None
+                    valid = forward_batch.seq_lens > 0
+                    forward_batch.input_ids = jax.sharding.reshard(
+                        jnp.where(valid, ranked[:, 0], 0), input_sharding
+                    )
+                    forward_batch.positions = jax.sharding.reshard(
+                        forward_batch.seq_lens, pos_sharding
+                    )
+                    forward_batch.seq_lens = jax.sharding.reshard(
+                        jnp.where(valid, forward_batch.seq_lens + 1, 0), seq_sharding
+                    )
+                    forward_batch.out_cache_loc = jax.sharding.reshard(
+                        jnp.where(valid, forward_batch.out_cache_loc + 1, -1), slot_sharding
+                    )
+                    if base_metadata is not None:
+                        backend.forward_metadata = _make_eagle3_decode_metadata(
+                            base_metadata,
+                            forward_batch.seq_lens,
+                            forward_batch.seq_lens,
+                            page_size=backend.page_size,
+                            dp_size=1,
+                        )
+                output, updates, _, _ = model(forward_batch, memory_pools, logits_metadata)
+                memory_pools.replace_all(updates)
+                with jax.named_scope("select_candidates"):
+                    ranked = candidate_ranker(output.next_token_logits)
+                ranked_steps.append(ranked)
+
+        return jnp.stack(ranked_steps, axis=0), updates
+
+    return standalone_draft_multi_step
+
+
 def _build_eagle3_recurrent_draft_extend(
     num_steps: int,
     topk: int,
