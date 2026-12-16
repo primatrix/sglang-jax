@@ -53,20 +53,38 @@ class DraftKV:
                     common += 1
             size = self.allocator.page_size
             keep = common // size * size
-            slots = self.pool.req_to_token[source.req_pool_idx, :keep]
-            self.pool.write((node.req_pool_idx, slice(0, keep)), slots)
-            self.references.update(int(slot) // size for slot in slots[::size])
-            node.processed = source.processed[:keep]
+            if keep > 0:
+                slots = self.pool.req_to_token[source.req_pool_idx, :keep]
+                self.pool.write((node.req_pool_idx, slice(0, keep)), slots)
+                self.references.update(int(slot) // size for slot in slots[::size])
             # Complete pages remain shared and read-only. Copy the partial page
             # on device instead of replaying up to page_size - 1 model inputs.
             if self.copy_pages is not None and common > keep:
-                tail = self.reserve([node], [common - keep])
-                if tail is None:
-                    self.free(node)
-                    return False
-                source_page = int(self.pool.req_to_token[source.req_pool_idx, keep]) // size
-                self.copy_pages(source_page, int(tail[0]) // size)
-                node.processed = source.processed[:common]
+                if isinstance(self.allocator, PagedTokenToKVPoolAllocator):
+                    page_slots = self.allocator.alloc(size)
+                    if page_slots is None:
+                        node.processed = source.processed[:keep]
+                        self.free(node)
+                        return False
+                    self.pool.write(
+                        (node.req_pool_idx, slice(keep, common)), page_slots[: common - keep]
+                    )
+                    dest_page = int(page_slots[0]) // size
+                    self.references[dest_page] += 1
+                    source_page = int(self.pool.req_to_token[source.req_pool_idx, keep]) // size
+                    self.copy_pages(source_page, dest_page)
+                    node.processed = source.processed[:common]
+                else:
+                    node.processed = source.processed[:keep]
+                    tail = self.reserve([node], [common - keep])
+                    if tail is None:
+                        self.free(node)
+                        return False
+                    source_page = int(self.pool.req_to_token[source.req_pool_idx, keep]) // size
+                    self.copy_pages(source_page, int(tail[0]) // size)
+                    node.processed = source.processed[:common]
+            else:
+                node.processed = source.processed[:keep]
         node.source = None
         return True
 
