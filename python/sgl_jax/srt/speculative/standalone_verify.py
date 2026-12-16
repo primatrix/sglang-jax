@@ -219,6 +219,8 @@ class VerifyMetadataCache:
         inputs,
         slots,
         verify_buckets,
+        *,
+        extra_page_id: int | None = None,
     ):
         """Fill the packed Target verify buffer directly on a warm template.
 
@@ -284,6 +286,9 @@ class VerifyMetadataCache:
             npages = len(page_starts)
             np.floor_divide(page_starts, page_size, out=buf[offset : offset + npages])
             offset += npages
+        if extra_page_id is not None and offset < total:
+            buf[offset] = int(extra_page_id)
+            offset += 1
         packed = self.upload(buf, self._data_sharding(worker.mesh), "packed_verify", owned=True)
         return prepared, metadata, logits, packed
 
@@ -372,10 +377,13 @@ def prepare_overlap_branch_table(
     prev_candidates: list[int] | tuple[int, ...],
     branches: dict[tuple[int, int], tuple[int, ...]],
     draft_tokens: int,
+    slot_table: np.ndarray,
 ):
-    """Pack Round N candidates + Round N+1 4-branch lookup table onto device."""
+    """Pack Round N candidates + Round N+1 4-branch lookup & physical slot table onto device."""
     width = draft_tokens + 1
-    total = 2 * width + width * draft_tokens
+    slot_len = 2 * width - 1
+    assert len(slot_table) == slot_len
+    total = 2 * width + width * draft_tokens + slot_len
     table = np.full(total, -1, dtype=np.int32)
     table[:draft_tokens] = prev_candidates
     expected_recoveries: dict[int, int] = {}
@@ -391,6 +399,8 @@ def prepare_overlap_branch_table(
             table[width + acc_len] = int(recovery)
             start = 2 * width + acc_len * draft_tokens
             table[start : start + draft_tokens] = selected_branches[acc_len]
+    slot_offset = 2 * width + width * draft_tokens
+    table[slot_offset : slot_offset + slot_len] = slot_table
     cache = getattr(worker, "_standalone_verify_metadata_cache", None)
     if cache is None:
         cache = worker._standalone_verify_metadata_cache = VerifyMetadataCache()
@@ -427,14 +437,24 @@ def predict_fused_verify_overlap(
             f"ssd-target-overlap-w{width}",
         )
     with jax.set_mesh(worker.mesh), timing.span("target.overlap_jit_dispatch"):
-        predictions, updates = step.dispatcher(
-            batch.forward_batch,
-            runner.memory_pools,
-            logits_metadata,
-            packed_base,
-            prev_predictions,
-            branch_table,
-        )
+        if hasattr(step.dispatcher, "call_packed_target_overlap"):
+            predictions, updates = step.dispatcher.call_packed_target_overlap(
+                batch.forward_batch,
+                runner.memory_pools,
+                logits_metadata,
+                packed_base,
+                prev_predictions,
+                branch_table,
+            )
+        else:
+            predictions, updates = step.dispatcher(
+                batch.forward_batch,
+                runner.memory_pools,
+                logits_metadata,
+                packed_base,
+                prev_predictions,
+                branch_table,
+            )
     misses = step.dispatcher.last_call_missed
     with timing.span("target.overlap_install_kv"):
         runner.memory_pools.replace_all(updates)

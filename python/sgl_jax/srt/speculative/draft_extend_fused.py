@@ -963,15 +963,14 @@ def _resolve_ssd_overlap_packed(
 ):
     """Resolve Round N+1's packed Target inputs on device from Round N's predictions.
 
-    ``branch_table`` layout (1D int32 of length ``2 * width + width * k``, ``k = width - 1``):
-      - ``[0 : k]``                 : Round N's ``k`` draft candidates
-      - ``[width : 2 * width]``     : expected recovery token per ``acc_len`` (``-1`` if absent)
-      - ``[2 * width : ...]``       : ``width * k`` draft candidates for ``acc_len = 0 .. k``
+    ``branch_table`` layout (1D int32 of length ``2 * width + width * k + (2 * width - 1)``):
+      - ``[0 : k]``                           : Round N's ``k = width - 1`` draft candidates
+      - ``[width : 2 * width]``               : expected recovery per ``acc_len`` (``-1`` if absent)
+      - ``[2 * width : 2 * width + width*k]`` : ``width * k`` draft candidates for ``acc_len=0..k``
+      - ``[slot_offset : slot_offset + 2*w-1]``: exact physical KV slots (supports cross-page!)
 
-    ``packed_base`` is the Round N+1 packed buffer assuming ``acc_len == 0`` (strictly
-    intra-page so ``page_indices`` is invariant across ``acc_len``). If the actual recovery
-    token does not match ``expected_recovery[acc_len]``, ``out_cache_loc`` is masked to ``-1``
-    so the KV cache remains completely untouched and Host can cleanly discard and replay.
+    If the actual recovery token does not match ``expected_recovery[acc_len]``,
+    ``out_cache_loc`` is masked to ``-1`` so the KV cache remains completely untouched.
     """
     k = width - 1
     orig_sharding = jax.typeof(packed_base).sharding
@@ -995,10 +994,12 @@ def _resolve_ssd_overlap_packed(
     selected_cands = jax.lax.dynamic_slice(p_table, (2 * width + acc_len * k,), (k,))
     next_tokens = jnp.concatenate([actual_recovery[None], selected_cands], axis=0)
 
+    slot_offset = 2 * width + width * k
+    shifted_slots = jax.lax.dynamic_slice(p_table, (slot_offset + acc_len,), (width,))
+    masked_slots = jnp.where(hit, shifted_slots, jnp.int32(-1))
+
     patched = p_base.at[0:width].set(next_tokens)
     patched = patched.at[n : n + width].set(p_base[n : n + width] + acc_len)
-    shifted_slots = p_base[2 * n : 2 * n + width] + acc_len
-    masked_slots = jnp.where(hit, shifted_slots, jnp.int32(-1))
     patched = patched.at[2 * n : 2 * n + width].set(masked_slots)
     patched = patched.at[3 * n].set(p_base[3 * n] + acc_len)
     patched = patched.at[3 * n + 2 * bs].set(p_base[3 * n + 2 * bs] + acc_len)
@@ -1111,7 +1112,26 @@ def _build_standalone_draft_step(candidate_ranker):
         logits_metadata,
         previous_ranked,
         packed_inputs=None,
+        page_copy_pairs=None,
     ):
+        if page_copy_pairs is not None:
+            with jax.named_scope("fused_copy_private_pages"):
+                sources = page_copy_pairs[0]
+                destinations = page_copy_pairs[1]
+                kv_pool = memory_pools.token_to_kv_pool
+                kv_pool.kv_buffer = [
+                    buffer.at[destinations].set(
+                        buffer.at[sources].get(
+                            out_sharding=NamedSharding(
+                                jax.typeof(buffer).sharding.mesh,
+                                P(None, *jax.typeof(buffer).sharding.spec[1:]),
+                            ),
+                        ),
+                        out_sharding=jax.typeof(buffer).sharding,
+                        indices_are_sorted=True,
+                    )
+                    for buffer in kv_pool.kv_buffer
+                ]
         if packed_inputs is not None:
             forward_batch, logits_metadata = _unpack_standalone_verify(
                 forward_batch, logits_metadata, packed_inputs

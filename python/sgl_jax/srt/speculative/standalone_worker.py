@@ -153,6 +153,8 @@ class _PendingOverlap:
     bid: int
     row: int
     base_slot: int
+    slot_table: np.ndarray
+    extra_page_base: int | None = None
 
 
 def _extract_overlap_branches(
@@ -436,6 +438,9 @@ class StandaloneWorker:
             return
         self._pending_overlap = None
         jax.block_until_ready(pending.ids)
+        if pending.extra_page_base is not None:
+            _, allocator = self.target.get_memory_pool()
+            allocator.free(np.array([pending.extra_page_base], dtype=np.int32))
 
     @partial(jax.profiler.annotate_function, name="standalone/target/discard_request")
     def discard(self, req: Req) -> None:
@@ -540,9 +545,11 @@ class StandaloneWorker:
         width: int,
         prev_ids: Any,
         *,
-        wait_budget_s: float = 0.0065,
+        wait_budget_s: float = 0.0072,
     ) -> None:
         """Speculatively enqueue Round N+1 while Round N is executing on TPU."""
+        from sgl_jax.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
+
         if (
             not getattr(self, "enable_target_overlap", False)
             or getattr(self, "_pending_overlap", None) is not None
@@ -562,13 +569,21 @@ class StandaloneWorker:
             return
         pool, allocator = self.target.get_memory_pool()
         page_size = allocator.page_size
-        if (
-            page_size <= 1
-            or (prev_start - 1) // page_size != (prev_start + 2 * width - 2) // page_size
-        ):
+        if page_size <= 1:
             return
         cache = getattr(self.target, "_standalone_verify_metadata_cache", None)
         if cache is None:
+            return
+
+        # Round N already allocated up to prev_start + width - 2.
+        round_n_last_pos = prev_start + width - 2
+        max_next_pos = prev_start + 2 * width - 2
+        round_n_last_page = round_n_last_pos // page_size
+        max_next_page = max_next_pos // page_size
+        if max_next_page - round_n_last_page > 1:
+            return
+        needs_extra_page = max_next_page > round_n_last_page
+        if needs_extra_page and type(allocator) is not PagedTokenToKVPoolAllocator:
             return
 
         expected_round = state.round_id
@@ -589,45 +604,103 @@ class StandaloneWorker:
                 if len(extracted) >= width:
                     break
                 if hasattr(prev_ids, "is_ready") and prev_ids.is_ready():
-                    break
+                    return
                 left = deadline - time.perf_counter()
                 if left <= 0:
                     break
                 self.condition.wait(timeout=min(left, 0.0005))
 
-        if not extracted:
+        # Never launch with a partial branch table or after Round N already finished.
+        if len(extracted) < width:
             return
-        rows = np.array([row], dtype=np.int32)
-        next_starts = np.array([prev_start], dtype=np.int32)
-        next_widths = np.array([width], dtype=np.int32)
-        next_slots = np.arange(base_slot + 1, base_slot + 1 + width, dtype=np.int32)
-        direct_base = cache.prepare_packed_target_direct(
-            self.target,
-            rows,
-            next_starts,
-            next_widths,
-            [[0] * width],
-            next_slots,
-            self.verify_buckets,
-        )
-        if direct_base is None:
+        if hasattr(prev_ids, "is_ready") and prev_ids.is_ready():
             return
-        prepared, _, logits_metadata, packed_base = direct_base
-        table_dev, expected_recoveries, selected_branches = prepare_overlap_branch_table(
-            self.target, prev_candidates, extracted, self.draft_tokens
-        )
-        if not expected_recoveries:
-            return
-        next_bid = acc_global_bid()
-        next_ids, next_misses = predict_fused_verify_overlap(
-            self.target,
-            prepared,
-            logits_metadata,
-            packed_base,
-            prev_ids,
-            table_dev,
-            width=width,
-        )
+
+        extra_page_base: int | None = None
+        if needs_extra_page:
+            extra_slots = allocator.alloc(page_size)
+            if extra_slots is None:
+                return
+            extra_page_base = int(extra_slots[0])
+
+        try:
+            slot_len = 2 * width - 1
+            slot_table = np.empty(slot_len, dtype=np.int32)
+            req_to_token = pool.req_to_token
+            for idx in range(slot_len):
+                pos = prev_start + idx
+                if pos <= round_n_last_pos:
+                    slot_table[idx] = int(req_to_token[row, pos])
+                elif pos // page_size == round_n_last_page:
+                    slot_table[idx] = int(req_to_token[row, round_n_last_pos]) + (
+                        pos - round_n_last_pos
+                    )
+                else:
+                    assert extra_page_base is not None
+                    slot_table[idx] = extra_page_base + (pos % page_size)
+
+            base_end = prev_start + width
+            existing_pages = (base_end + page_size - 1) // page_size
+            needed_pages = max_next_page + 1
+            extra_page_id = (
+                (extra_page_base // page_size)
+                if (extra_page_base is not None and needed_pages > existing_pages)
+                else None
+            )
+            rows = np.array([row], dtype=np.int32)
+            next_starts = np.array([prev_start], dtype=np.int32)
+            next_widths = np.array([width], dtype=np.int32)
+            if extra_page_base is not None and needed_pages == existing_pages:
+                req_to_token[row, max_next_page * page_size] = extra_page_base
+                try:
+                    direct_base = cache.prepare_packed_target_direct(
+                        self.target,
+                        rows,
+                        next_starts,
+                        next_widths,
+                        [[0] * width],
+                        slot_table[:width],
+                        self.verify_buckets,
+                    )
+                finally:
+                    req_to_token[row, max_next_page * page_size] = 0
+            else:
+                direct_base = cache.prepare_packed_target_direct(
+                    self.target,
+                    rows,
+                    next_starts,
+                    next_widths,
+                    [[0] * width],
+                    slot_table[:width],
+                    self.verify_buckets,
+                    extra_page_id=extra_page_id,
+                )
+            if direct_base is None:
+                if extra_page_base is not None:
+                    allocator.free(np.array([extra_page_base], dtype=np.int32))
+                return
+            prepared, _, logits_metadata, packed_base = direct_base
+            table_dev, expected_recoveries, selected_branches = prepare_overlap_branch_table(
+                self.target, prev_candidates, extracted, self.draft_tokens, slot_table
+            )
+            if len(expected_recoveries) < width:
+                if extra_page_base is not None:
+                    allocator.free(np.array([extra_page_base], dtype=np.int32))
+                return
+            next_bid = acc_global_bid()
+            next_ids, next_misses = predict_fused_verify_overlap(
+                self.target,
+                prepared,
+                logits_metadata,
+                packed_base,
+                prev_ids,
+                table_dev,
+                width=width,
+            )
+        except Exception:
+            if extra_page_base is not None:
+                allocator.free(np.array([extra_page_base], dtype=np.int32))
+            raise
         self._pending_overlap = _PendingOverlap(
             rid=req.rid,
             round_id=expected_round + 1,
@@ -641,6 +714,8 @@ class StandaloneWorker:
             bid=next_bid,
             row=row,
             base_slot=base_slot,
+            slot_table=slot_table,
+            extra_page_base=extra_page_base,
         )
         self.stats["ssd_overlap_launches"] += 1
 
@@ -746,6 +821,7 @@ class StandaloneWorker:
             pending = getattr(self, "_pending_overlap", None)
             self._pending_overlap = None
             overlap_hit = False
+            acc_prev = -1
             if pending is not None:
                 if (
                     len(reqs) == 1
@@ -765,14 +841,32 @@ class StandaloneWorker:
                         overlap_hit = True
                 if not overlap_hit:
                     jax.block_until_ready(pending.ids)
+                    if pending.extra_page_base is not None:
+                        allocator.free(np.array([pending.extra_page_base], dtype=np.int32))
                     self.stats["ssd_overlap_misses"] += 1
 
-            if _allocate(pool, allocator, rows, starts, widths - 1) is None:
-                if overlap_hit:
-                    jax.block_until_ready(pending.ids)
-                with self.condition:
-                    self.stats["target_kv_fallbacks"] += 1
-                return None
+            if overlap_hit:
+                assert pending is not None
+                row0 = int(rows[0])
+                s_cur = int(starts[0])
+                used_slots = pending.slot_table[acc_prev : acc_prev + pending.width]
+                actual_anchor = int(pool.req_to_token[row0, s_cur - 1])
+                extra_consumed = False
+                if pending.extra_page_base is not None:
+                    extra_page_id = pending.extra_page_base // allocator.page_size
+                    if any(int(sl) // allocator.page_size == extra_page_id for sl in used_slots):
+                        extra_consumed = True
+                        if actual_anchor != int(used_slots[0]):
+                            allocator.free(np.array([actual_anchor], dtype=np.int32))
+                            pool.write((row0, slice(s_cur - 1, s_cur)), used_slots[:1])
+                pool.write((row0, slice(s_cur, s_cur + pending.width - 1)), used_slots[1:])
+                if pending.extra_page_base is not None and not extra_consumed:
+                    allocator.free(np.array([pending.extra_page_base], dtype=np.int32))
+            else:
+                if _allocate(pool, allocator, rows, starts, widths - 1) is None:
+                    with self.condition:
+                        self.stats["target_kv_fallbacks"] += 1
+                    return None
 
             direct_packed = None
             work = None

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import multiprocessing as mp
 import os
 import queue
+import threading
 from collections.abc import Mapping, Sequence
 from functools import partial
 from typing import TYPE_CHECKING, Protocol
@@ -166,8 +168,38 @@ class SerialDraftTransport:
         self._events.put(StoppedMessage())
 
 
+class _PipeEndpoint:
+    """Thread-safe Queue-compatible wrapper around a unidirectional OS Pipe."""
+
+    def __init__(self, conn) -> None:
+        self._conn = conn
+        self._lock = threading.Lock()
+
+    def __getstate__(self):
+        return self._conn
+
+    def __setstate__(self, conn) -> None:
+        self._conn = conn
+        self._lock = threading.Lock()
+
+    def put(self, message) -> None:
+        with self._lock:
+            self._conn.send(message)
+
+    def get(self, timeout: float | None = None):
+        if timeout is not None and not self._conn.poll(timeout):
+            raise queue.Empty
+        try:
+            return self._conn.recv()
+        except EOFError as exc:
+            raise queue.Empty from exc
+
+    def close(self) -> None:
+        self._conn.close()
+
+
 class DraftProcessTransport:
-    """One local Draft process behind typed command and event queues."""
+    """One local Draft process behind low-latency unidirectional OS pipes."""
 
     def __init__(
         self,
@@ -177,8 +209,10 @@ class DraftProcessTransport:
         target_vocab_size: int,
     ) -> None:
         context = mp.get_context("spawn")
-        self._command_queue = context.Queue(maxsize=4096)
-        self._event_queue = context.Queue(maxsize=4096)
+        cmd_recv, cmd_send = context.Pipe(duplex=False)
+        evt_recv, evt_send = context.Pipe(duplex=False)
+        self._command_send = _PipeEndpoint(cmd_send)
+        self._event_recv = _PipeEndpoint(evt_recv)
         self._process = context.Process(
             target=run_standalone_draft_process,
             args=(
@@ -186,8 +220,8 @@ class DraftProcessTransport:
                 target_vocab,
                 tuple(target_architectures),
                 target_vocab_size,
-                self._command_queue,
-                self._event_queue,
+                _PipeEndpoint(cmd_recv),
+                _PipeEndpoint(evt_send),
             ),
             name="sglang::standalone_draft",
             daemon=True,
@@ -199,6 +233,8 @@ class DraftProcessTransport:
             os.environ.update(draft_environment)
             self._process.start()
         finally:
+            cmd_recv.close()
+            evt_send.close()
             for name, value in previous.items():
                 if value is None:
                     os.environ.pop(name, None)
@@ -211,11 +247,11 @@ class DraftProcessTransport:
             raise RuntimeError(
                 f"Standalone Draft process exited with code {self._process.exitcode}"
             )
-        self._command_queue.put(message)
+        self._command_send.put(message)
 
     @partial(jax.profiler.annotate_function, name="standalone/ssd/target/wait_event")
     def receive(self, timeout: float | None = None) -> DraftEvent:
-        return self._event_queue.get(timeout=timeout)
+        return self._event_recv.get(timeout=timeout)
 
     def is_alive(self) -> bool:
         return self._process.is_alive()
@@ -225,11 +261,12 @@ class DraftProcessTransport:
             return
         self._closed = True
         if self._process.is_alive():
-            self._command_queue.put(ShutdownRequest())
+            with contextlib.suppress(OSError):
+                self._command_send.put(ShutdownRequest())
             self._process.join(timeout=30)
         if self._process.is_alive():
             logger.error("Standalone Draft did not stop in time; terminating it")
             self._process.terminate()
             self._process.join(timeout=5)
-        self._command_queue.close()
-        self._event_queue.close()
+        self._command_send.close()
+        self._event_recv.close()

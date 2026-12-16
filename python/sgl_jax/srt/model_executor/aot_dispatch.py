@@ -135,6 +135,7 @@ class AotDispatcher:
         self._enabled = True if always_enable else None  # decided on first call if None
         self.last_call_missed = 0
         self._packed_target_fast = None
+        self._packed_target_overlap_fast = None
 
     def _cache_size(self) -> int:
         if self._enabled:
@@ -144,6 +145,7 @@ class AotDispatcher:
     def invalidate(self) -> None:
         self._cache.clear()
         self._packed_target_fast = None
+        self._packed_target_overlap_fast = None
 
     def ensure_stable_args(self, stable_call_args: tuple, stable_flat_args: tuple) -> None:
         """Rebind the stable containers if the caller replaced them.
@@ -165,6 +167,7 @@ class AotDispatcher:
         self._stable_ids = tuple(id(a) for a in stable_flat_args)
         self._cache.clear()
         self._packed_target_fast = None
+        self._packed_target_overlap_fast = None
 
     def __call__(self, *dyn_args):
         self.last_call_missed = 0
@@ -177,6 +180,7 @@ class AotDispatcher:
             self._stable_ids = tuple(id(a) for a in self._stable_flat_args)
             self._cache.clear()
             self._packed_target_fast = None
+            self._packed_target_overlap_fast = None
 
         dyn_leaves, dyn_tree = jax.tree_util.tree_flatten(dyn_args)
         # Batch mode and other pytree metadata can change the program even
@@ -264,8 +268,8 @@ class AotDispatcher:
                 exp_packed_layout,
                 kv_pool,
                 kv_len,
-                last_kv_first,
-                last_kv_last,
+                exp_kv_shape,
+                exp_kv_sharding,
                 kv_start,
                 kv_end,
                 packed_pos,
@@ -288,8 +292,8 @@ class AotDispatcher:
                 and (exp_packed_layout is None or packed_inputs.format.layout == exp_packed_layout)
                 and isinstance(kv_list, list)
                 and len(kv_list) == kv_len
-                and kv_list[0] is last_kv_first
-                and kv_list[-1] is last_kv_last
+                and kv_list[0].sharding is exp_kv_sharding
+                and kv_list[0].shape == exp_kv_shape
             ):
                 self.last_call_missed = 0
                 for pos, buf in zip(template_positions, template_bufs):
@@ -302,17 +306,212 @@ class AotDispatcher:
                     call_bufs[kv_start:kv_end] = [None] * kv_len
                     call_bufs[packed_pos] = None
                 out_flat = results.consume_with_handlers(out_handlers)
-                new_kv = out_flat[1:]
-                # Update fast-state KV sentinels for the next step.
-                fast[10] = new_kv[0]
-                fast[11] = new_kv[-1]
-                return out_flat[0], new_kv
+                return out_flat[0], out_flat[1:]
 
         predictions, updates = self(forward_batch, memory_pools, logits_metadata, packed_inputs)
         self._try_capture_packed_target_fast(
             forward_batch, memory_pools, logits_metadata, packed_inputs, updates
         )
         return predictions, updates
+
+    def call_packed_target_overlap(
+        self,
+        forward_batch,
+        memory_pools,
+        logits_metadata,
+        packed_base,
+        prev_predictions,
+        branch_table,
+    ):
+        """Zero-flatten fast path for steady-state Overlap-1 SSD Target verify."""
+        fast = self._packed_target_overlap_fast
+        if fast is not None:
+            (
+                exp_fwd_id,
+                exp_logits_id,
+                exp_pools_id,
+                exp_specs,
+                kv_pool,
+                kv_len,
+                exp_kv_shape,
+                exp_kv_sharding,
+                kv_start,
+                kv_end,
+                extra_positions,
+                xla_exec,
+                out_handlers,
+                call_bufs,
+                template_bufs,
+                template_positions,
+            ) = fast
+            kv_list = kv_pool.kv_buffer
+            extras = (packed_base, prev_predictions, branch_table)
+            if (
+                id(forward_batch) == exp_fwd_id
+                and id(logits_metadata) == exp_logits_id
+                and id(memory_pools) == exp_pools_id
+                and isinstance(kv_list, list)
+                and len(kv_list) == kv_len
+                and kv_list[0].sharding is exp_kv_sharding
+                and kv_list[0].shape == exp_kv_shape
+                and all(
+                    isinstance(arr, _xc.ArrayImpl)
+                    and arr.shape == spec[0]
+                    and arr.dtype == spec[1]
+                    and arr.weak_type == spec[2]
+                    and arr.sharding is spec[3]
+                    and (spec[4] is None or arr.format.layout == spec[4])
+                    for arr, spec in zip(extras, exp_specs)
+                )
+            ):
+                self.last_call_missed = 0
+                for pos, buf in zip(template_positions, template_bufs):
+                    call_bufs[pos] = buf
+                call_bufs[kv_start:kv_end] = kv_list
+                for pos, arr in zip(extra_positions, extras):
+                    call_bufs[pos] = arr
+                try:
+                    results = xla_exec.execute_sharded(call_bufs)
+                finally:
+                    call_bufs[kv_start:kv_end] = [None] * kv_len
+                    for pos in extra_positions:
+                        call_bufs[pos] = None
+                out_flat = results.consume_with_handlers(out_handlers)
+                return out_flat[0], out_flat[1:]
+
+        predictions, updates = self(
+            forward_batch,
+            memory_pools,
+            logits_metadata,
+            packed_base,
+            prev_predictions,
+            branch_table,
+        )
+        self._try_capture_packed_target_overlap_fast(
+            forward_batch,
+            memory_pools,
+            logits_metadata,
+            packed_base,
+            prev_predictions,
+            branch_table,
+            updates,
+        )
+        return predictions, updates
+
+    def _try_capture_packed_target_overlap_fast(
+        self,
+        forward_batch,
+        memory_pools,
+        logits_metadata,
+        packed_base,
+        prev_predictions,
+        branch_table,
+        updates,
+    ) -> None:
+        extras = (packed_base, prev_predictions, branch_table)
+        if not self._enabled or not all(isinstance(arr, _xc.ArrayImpl) for arr in extras):
+            return
+        pools = getattr(memory_pools, "_pools", None)
+        if not isinstance(pools, dict) or len(pools) != 1 or "token_to_kv_pool" not in pools:
+            return
+        kv_pool = pools["token_to_kv_pool"]
+        kv_list = getattr(kv_pool, "kv_buffer", None)
+        if not isinstance(kv_list, list) or not kv_list:
+            return
+        if not isinstance(updates, dict) or set(updates.keys()) != {"token_to_kv_pool"}:
+            return
+        new_kv = updates["token_to_kv_pool"]
+        if not isinstance(new_kv, list) or len(new_kv) != len(kv_list):
+            return
+        dyn_args = (
+            forward_batch,
+            memory_pools,
+            logits_metadata,
+            packed_base,
+            prev_predictions,
+            branch_table,
+        )
+        dyn_leaves, dyn_tree = jax.tree_util.tree_flatten(dyn_args)
+        key = (
+            dyn_tree,
+            tuple(
+                (
+                    (a.shape, a.dtype, a.weak_type)
+                    if isinstance(a, jax.Array)
+                    else ((aval := jax.typeof(a)).shape, aval.dtype, aval.weak_type)
+                )
+                for a in dyn_leaves
+            ),
+        )
+        entry = self._cache.get(key)
+        if entry is None or entry is _FALLBACK:
+            return
+        (
+            xla_exec,
+            out_handlers,
+            _out_tree,
+            call_bufs,
+            n_static,
+            dyn_kept,
+            dyn_shardings,
+            dyn_layouts,
+            _dyn_copy,
+            _accepted_shardings,
+            _accepted_formats,
+        ) = entry
+        if len(out_handlers) != 1 + len(kv_list):
+            return
+        kv_ids = {id(b): idx for idx, b in enumerate(kv_list)}
+        extra_ids = {id(arr): idx for idx, arr in enumerate(extras)}
+        kv_positions = []
+        extra_positions: list[int | None] = [None] * len(extras)
+        extra_js: list[int | None] = [None] * len(extras)
+        template_bufs = []
+        template_positions = []
+        for j, leaf_idx in enumerate(dyn_kept):
+            leaf = dyn_leaves[leaf_idx]
+            pos = n_static + j
+            if id(leaf) in extra_ids:
+                idx = extra_ids[id(leaf)]
+                extra_positions[idx] = pos
+                extra_js[idx] = j
+            elif id(leaf) in kv_ids:
+                kv_positions.append((kv_ids[id(leaf)], pos))
+            else:
+                if not isinstance(leaf, _xc.ArrayImpl):
+                    return
+                template_positions.append(pos)
+                template_bufs.append(leaf)
+        if any(p is None for p in extra_positions) or len(kv_positions) != len(kv_list):
+            return
+        kv_positions.sort(key=lambda pair: pair[0])
+        kv_start = kv_positions[0][1]
+        if any(pos != kv_start + idx for idx, pos in kv_positions):
+            return
+        exp_specs = []
+        for arr, j in zip(extras, extra_js):
+            assert j is not None
+            if arr.sharding != dyn_shardings[j]:
+                return
+            exp_specs.append((arr.shape, arr.dtype, arr.weak_type, arr.sharding, dyn_layouts[j]))
+        self._packed_target_overlap_fast = (
+            id(forward_batch),
+            id(logits_metadata),
+            id(memory_pools),
+            tuple(exp_specs),
+            kv_pool,
+            len(kv_list),
+            new_kv[0].shape,
+            new_kv[0].sharding,
+            kv_start,
+            kv_start + len(kv_list),
+            tuple(extra_positions),
+            xla_exec,
+            out_handlers,
+            call_bufs,
+            tuple(template_bufs),
+            tuple(template_positions),
+        )
 
     def _try_capture_packed_target_fast(
         self, forward_batch, memory_pools, logits_metadata, packed_inputs, updates
@@ -401,8 +600,8 @@ class AotDispatcher:
             dyn_layouts[packed_j],
             kv_pool,
             len(kv_list),
-            new_kv[0],
-            new_kv[-1],
+            new_kv[0].shape,
+            new_kv[0].sharding,
             kv_start,
             kv_start + len(kv_list),
             packed_pos,

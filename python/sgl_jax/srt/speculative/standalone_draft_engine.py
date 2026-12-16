@@ -283,7 +283,7 @@ def _precompile_draft_compaction(worker) -> int:
 
 
 @partial(jax.profiler.annotate_function, name="standalone/ssd/draft/submit_step")
-def _predict_step_async(worker, batch, previous_ranked=None):
+def _predict_step_async(worker, batch, previous_ranked=None, page_copy_pairs=None):
     """Dispatch one Draft forward, optionally consuming a device token/metadata future."""
     from sgl_jax.srt.layers.attention.flashattention_backend import FlashAttention
     from sgl_jax.srt.speculative.draft_extend_fused import (
@@ -297,6 +297,7 @@ def _predict_step_async(worker, batch, previous_ranked=None):
     reuse = (
         context is not None
         and previous_ranked is context.ranked
+        and page_copy_pairs is None
         and context.next_decode is not None
         and batch.forward_mode.is_decode()
         and batch.cache_loc is context.work.cache_loc
@@ -312,6 +313,16 @@ def _predict_step_async(worker, batch, previous_ranked=None):
             prepared, options = prepare_cached_verify(worker, batch, packed=True)
         if "packed_inputs" in options:
             worker._ssd_packed_steps = getattr(worker, "_ssd_packed_steps", 0) + 1
+            if page_copy_pairs is not None:
+                return _dispatch_draft_step(
+                    worker,
+                    batch,
+                    prepared.forward_batch,
+                    options["logits_metadata"],
+                    previous_ranked,
+                    options["packed_inputs"],
+                    page_copy_pairs=page_copy_pairs,
+                )
             return _dispatch_draft_step(
                 worker,
                 batch,
@@ -337,10 +348,16 @@ def _predict_step_async(worker, batch, previous_ranked=None):
             forward.attn_backend = copy.copy(runner.attn_backend)
             metadata = _prepare_logits_metadata(batch, worker.mesh, include_accept_lens=False)
             worker._ssd_metadata_rebuilds = getattr(worker, "_ssd_metadata_rebuilds", 0) + 1
+    if page_copy_pairs is not None:
+        return _dispatch_draft_step(
+            worker, batch, forward, metadata, previous_ranked, page_copy_pairs=page_copy_pairs
+        )
     return _dispatch_draft_step(worker, batch, forward, metadata, previous_ranked)
 
 
-def _dispatch_draft_step(worker, batch, forward, metadata, previous_ranked, packed_inputs=None):
+def _dispatch_draft_step(
+    worker, batch, forward, metadata, previous_ranked, packed_inputs=None, page_copy_pairs=None
+):
     from sgl_jax.srt.model_executor.aot_dispatch import (
         decode_no_sc_gather_compiler_options_fn,
     )
@@ -372,6 +389,7 @@ def _dispatch_draft_step(worker, batch, forward, metadata, previous_ranked, pack
             metadata,
             previous_ranked,
             packed_inputs,
+            page_copy_pairs,
         )
     misses = step.dispatcher.last_call_missed
     runner.memory_pools.replace_all(updates)
@@ -1160,7 +1178,9 @@ class _DraftEngine:
                 for key, state, node, _end, position in selected
             ]
 
-    def _run_split_steps(self, selected: list[DraftSelection], work: ModelWorkerBatch) -> None:
+    def _run_split_steps(
+        self, selected: list[DraftSelection], work: ModelWorkerBatch, page_copy_pairs=None
+    ) -> None:
         """Run a Draft cohort behind an outcome fence."""
         state_keys = {}
         for request_key, state, *_rest in selected:
@@ -1170,7 +1190,7 @@ class _DraftEngine:
             for state, _request_key in tracked:
                 state.inflight_cohorts += 1
         try:
-            self._run_split_steps_impl(selected, work)
+            self._run_split_steps_impl(selected, work, page_copy_pairs=page_copy_pairs)
         finally:
             deferred = []
             with self.condition:
@@ -1188,7 +1208,9 @@ class _DraftEngine:
                 if self.requests.get(request_key) is state:
                     self.commit(request_key, *outcome)
 
-    def _run_split_steps_impl(self, selected: list[DraftSelection], work: ModelWorkerBatch) -> None:
+    def _run_split_steps_impl(
+        self, selected: list[DraftSelection], work: ModelWorkerBatch, page_copy_pairs=None
+    ) -> None:
         """Queue at most one continuation while collecting/publishing the current step.
 
         Retiring rows are compacted with a small device gather before the next
@@ -1212,7 +1234,12 @@ class _DraftEngine:
         self.producer_phase = "forward"
         timing_rows = self._timing_rows(selected)
         with timing.span("draft.submit", rows=timing_rows):
-            pending, misses = _predict_step_async(self.draft, work)
+            if page_copy_pairs is not None:
+                pending, misses = _predict_step_async(
+                    self.draft, work, page_copy_pairs=page_copy_pairs
+                )
+            else:
+                pending, misses = _predict_step_async(self.draft, work)
         for depth in range(self.draft_tokens + 1):
             following = None
             next_pending = None
@@ -1428,13 +1455,15 @@ class _DraftEngine:
                     timing.span("draft.prepare_batch"),
                 ):
                     copies = getattr(self, "pending_page_copies", [])
+                    page_copy_pairs = None
                     with (
                         jax.profiler.TraceAnnotation("standalone/ssd/draft/copy_kv"),
                         timing.span("draft.copy_kv"),
                     ):
                         if copies:
+                            from jax._src.lib import xla_client as _xc
+
                             copy_started = time.perf_counter()
-                            runner = self.draft.model_runner
                             bucket = 1 << (len(copies) - 1).bit_length()
                             pairs = np.asarray(copies, dtype=np.int32)
                             pairs = pairs[np.argsort(pairs[:, 1], kind="stable")]
@@ -1444,11 +1473,27 @@ class _DraftEngine:
                                 constant_values=0,
                             )
                             pairs_host = np.ascontiguousarray(padded.T)
-                            buffers, copy_misses = _copy_draft_pages_aot(
-                                self.draft, runner.token_to_kv_pool.kv_buffer, pairs_host
-                            )
-                            runner.memory_pools.replace_all(buffers)
-                            self.stats["draft_compile_misses"] += copy_misses
+                            sharding = getattr(self.draft, "_ssd_page_copy_sharding", None)
+                            if sharding is None:
+                                sharding = self.draft._ssd_page_copy_sharding = NamedSharding(
+                                    self.draft.mesh, P()
+                                )
+                            fast_meta = getattr(self.draft, "_ssd_page_copy_put_meta", None)
+                            if fast_meta is not None and fast_meta[0] == pairs_host.shape:
+                                _, aval, devs, n_devs = fast_meta
+                                page_copy_pairs = _xc.batched_device_put(
+                                    aval, sharding, [pairs_host] * n_devs, devs
+                                )
+                            else:
+                                page_copy_pairs = jax.device_put(pairs_host, sharding)
+                                if len(self.draft.mesh.local_devices) == self.draft.mesh.size:
+                                    devs = list(self.draft.mesh.local_devices)
+                                    self.draft._ssd_page_copy_put_meta = (
+                                        pairs_host.shape,
+                                        page_copy_pairs.aval,
+                                        devs,
+                                        len(devs),
+                                    )
                             self.stats["draft_copied_tail_pages"] += len(copies)
                             self.stats["draft_private_copy_dispatch_us"] += int(
                                 (time.perf_counter() - copy_started) * 1e6
@@ -1474,7 +1519,7 @@ class _DraftEngine:
                         decode=all(len(ids) == 1 for ids in inputs),
                         allocated_ends=[len(node.processed) for node in nodes],
                     )
-                self._run_split_steps(selected, work)
+                self._run_split_steps(selected, work, page_copy_pairs=page_copy_pairs)
             except Exception:
                 logger.exception("SSD draft batch failed")
                 with self.condition:

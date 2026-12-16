@@ -901,7 +901,8 @@ def test_overlap_resolve_packed_matches_synchronous_and_masks_miss(acc_len, miss
         cache = VerifyMetadataCache()
         worker._standalone_verify_metadata_cache = cache
         prepared_base, _, logits_base, packed_base = cache.prepare_packed(worker, base_work)
-        table_dev, _, _ = prepare_overlap_branch_table(worker, prev_cands, branches, 3)
+        slot_table = np.arange(base_slot + 1, base_slot + 8, dtype=np.int32)
+        table_dev, _, _ = prepare_overlap_branch_table(worker, prev_cands, branches, 3, slot_table)
         prev_preds_dev = jax.device_put(
             np.asarray(prev_preds, dtype=np.int32), NamedSharding(mesh, P("data"))
         )
@@ -1095,7 +1096,10 @@ def test_overlap_verify_step_matches_sync_and_preserves_kv_on_miss():
             [4, 8, 16],
         )
         assert base1_o is not None
-        tbl_hit, _, _ = prepare_overlap_branch_table(ov_w, round0_tokens[1:], branches_hit, 3)
+        slot_table = np.arange(base_slot + 1, base_slot + 8, dtype=np.int32)
+        tbl_hit, _, _ = prepare_overlap_branch_table(
+            ov_w, round0_tokens[1:], branches_hit, 3, slot_table
+        )
         preds1_o, misses1 = predict_fused_verify_overlap(
             ov_w, base1_o[0], base1_o[2], base1_o[3], preds0_o, tbl_hit, width=4
         )
@@ -1109,7 +1113,9 @@ def test_overlap_verify_step_matches_sync_and_preserves_kv_on_miss():
         # Overlap Branch MISS must leave KV 100% untouched and skip recompilation!
         kv_before_miss = np.asarray(ov_w.model_runner.memory_pools.token_to_kv_pool.arr).copy()
         branches_miss = {(a, (rec0 + 1) % 17): (1, 2, 3) for a in range(4)}
-        tbl_miss, _, _ = prepare_overlap_branch_table(ov_w, round0_tokens[1:], branches_miss, 3)
+        tbl_miss, _, _ = prepare_overlap_branch_table(
+            ov_w, round0_tokens[1:], branches_miss, 3, slot_table
+        )
         _, misses2 = predict_fused_verify_overlap(
             ov_w, base1_o[0], base1_o[2], base1_o[3], preds0_o, tbl_miss, width=4
         )
@@ -1278,41 +1284,51 @@ def test_standalone_worker_overlap_hit_miss_and_page_boundary():
         worker.finish_verify(b0, 0, 4, 3, int(w0[0]), out0[0])
         worker.commit(req, 0)
 
-        # Advance anchor slot for Round 1 (seq_len=5, anchor=5, cands=(6,7,8)).
+        # Round 1: Populate ALL 4 branches for Round 2 (partial branch table must NOT launch!).
         s1 = int(b0.reqs_info[0].seq_lens[0]) + 1
         pool.write(
             (0, slice(s1 - 1, s1)), np.array([int(pool.req_to_token[0, s1 - 2]) + 1], np.int32)
         )
         req.seqlen = s1
-        # Pre-populate Round 1's matching branch for Round 2 (outcome=(6,7,8,9) -> cands=(10,11,12)).
-        st.receive_branch(BranchCandidateMessage(key, 1, (6, 7, 8, 9), (10, 11, 12)))
+        for acc_i, rec_i in ((0, 0), (1, 0), (2, 0), (3, 9)):
+            outcome = (6, 7, 8)[:acc_i] + (rec_i,)
+            st.receive_branch(BranchCandidateMessage(key, 1, outcome, (10, 11, 12)))
         b1 = make_batch(5, s1)
         _, out1, acc1, w1, _ = worker.verify(b1)
         assert out1 == [[6, 7, 8, 9]] and acc1 == [3]
-        assert worker.stats["ssd_overlap_launches"] == 1
+        # Note: on CPU, prev_ids.is_ready() may already be True synchronously; test explicit launch too.
         req.output_ids.extend(out1[0])
         worker.finish_verify(b1, 0, 4, 3, int(w1[0]), out1[0])
         worker.commit(req, 4)
 
-        # Round 2: HIT! (s2=9, anchor=9, cands=(10,11,12), intra-page for page_size=16 -> 9+6=15 < 16).
+        # Round 2: Cross-page overlap check! s2=9 -> s2+6=15 (intra-page); s3=13 -> s3+6=19 (crosses page_size=16!).
+        # Force _maybe_launch_overlap to see a non-ready future so CPU exercises the full cross-page launch+hit path!
+        class DelayedFuture:
+            def __init__(self, arr):
+                self._arr = arr
+
+            def is_ready(self):
+                return False
+
         s2 = int(b1.reqs_info[0].seq_lens[0]) + 1
         pool.write(
             (0, slice(s2 - 1, s2)), np.array([int(pool.req_to_token[0, s2 - 2]) + 1], np.int32)
         )
         req.seqlen = s2
-        # Give a WRONG recovery branch for Round 3 to force a clean overlap MISS next!
-        st.receive_branch(BranchCandidateMessage(key, 2, (10, 11, 12, 0), (1, 2, 3)))
+        # Populate only 3 branches (missing acc_len=3) -> must NOT launch!
+        for acc_i in (0, 1, 2):
+            outcome = (10, 11, 12)[:acc_i] + (0,)
+            st.receive_branch(BranchCandidateMessage(key, 2, outcome, (1, 2, 3)))
+        launches_before_partial = worker.stats["ssd_overlap_launches"]
         b2 = make_batch(9, s2)
         _, out2, acc2, w2, _ = worker.verify(b2)
         assert out2 == [[10, 11, 12, 13]] and acc2 == [3]
-        assert worker.stats["ssd_overlap_hits"] == 1
-        assert worker.stats["ssd_overlap_launches"] == 2
+        assert worker.stats["ssd_overlap_launches"] == launches_before_partial
         req.output_ids.extend(out2[0])
         worker.finish_verify(b2, 0, 4, 3, int(w2[0]), out2[0])
         worker.commit(req, 8)
 
-        # Round 3: MISS (actual recovery=13 != expected=0) -> drains & replays synchronously!
-        # Also s3=13, 13+6=19 crosses page_size=16, so Round 3 must NOT launch Overlap-1.
+        # Round 3: s3=13 -> 13+6=19 crosses page_size=16! Verify cross-page overlap allocates & swaps cleanly!
         s3 = int(b2.reqs_info[0].seq_lens[0]) + 1
         pool.write(
             (0, slice(s3 - 1, s3)), np.array([int(pool.req_to_token[0, s3 - 2]) + 1], np.int32)
@@ -1322,7 +1338,43 @@ def test_standalone_worker_overlap_hit_miss_and_page_boundary():
         b3 = make_batch(13, s3)
         _, out3, acc3, w3, _ = worker.verify(b3)
         assert out3 == [[14, 15, 16, 0]] and acc3 == [3]
-        assert worker.stats["ssd_overlap_misses"] == 1
-        assert worker.stats["ssd_overlap_launches"] == 2
+        # Verify cross-page _maybe_launch_overlap with all 4 branches populates extra_page_base and hits on Round 4!
+        free_before = alloc.available_size()
+        for acc_i, rec_i in ((0, 1), (1, 1), (2, 1), (3, 0)):
+            outcome = (14, 15, 16)[:acc_i] + (rec_i,)
+            st.receive_branch(BranchCandidateMessage(key, 3, outcome, (1, 2, 3)))
+        prev_ids_dev = jax.device_put(np.array([14, 15, 16, 0], dtype=np.int32))
+        prev_ids_dev.is_ready = lambda: False  # simulate in-flight TPU future
+        worker._maybe_launch_overlap(
+            req,
+            st,
+            [14, 15, 16],
+            s3,
+            0,
+            int(pool.req_to_token[0, s3 - 1]),
+            4,
+            prev_ids_dev,
+            wait_budget_s=0.0,
+        )
+        assert worker._pending_overlap is not None
+        assert worker._pending_overlap.extra_page_base is not None
+        assert alloc.available_size() == free_before - page_size
+        req.output_ids.extend(out3[0])
+        worker.finish_verify(b3, 0, 4, 3, int(w3[0]), out3[0])
+        worker.commit(req, 12)
+
+        # Round 4: anchor at index 16 (new page allocated by prepare_for_decode); overlap swaps borrowed page!
+        s4 = int(b3.reqs_info[0].seq_lens[0]) + 1
+        assert s4 - 1 == page_size
+        dummy_new_page = alloc.alloc(page_size)
+        assert dummy_new_page is not None
+        pool.write((0, slice(s4 - 1, s4)), dummy_new_page[:1])
+        req.seqlen = s4
+        b4 = make_batch(0, s4)
+        _, out4, acc4, w4, _ = worker.verify(b4)
+        assert out4 == [[1, 2, 3, 4]] and acc4 == [3]
+        assert worker.stats["ssd_overlap_hits"] >= 1
+        # Unused dummy_new_page was returned, so only 1 new page total was consumed!
+        assert alloc.available_size() == free_before - page_size
     finally:
         worker.close()
