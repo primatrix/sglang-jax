@@ -136,6 +136,7 @@ class AotDispatcher:
         self.last_call_missed = 0
         self._packed_target_fast = None
         self._packed_target_overlap_fast = None
+        self._packed_draft_fast: dict = {}
 
     def _cache_size(self) -> int:
         if self._enabled:
@@ -146,6 +147,7 @@ class AotDispatcher:
         self._cache.clear()
         self._packed_target_fast = None
         self._packed_target_overlap_fast = None
+        self._packed_draft_fast.clear()
 
     def ensure_stable_args(self, stable_call_args: tuple, stable_flat_args: tuple) -> None:
         """Rebind the stable containers if the caller replaced them.
@@ -168,6 +170,7 @@ class AotDispatcher:
         self._cache.clear()
         self._packed_target_fast = None
         self._packed_target_overlap_fast = None
+        self._packed_draft_fast.clear()
 
     def __call__(self, *dyn_args):
         self.last_call_missed = 0
@@ -504,6 +507,225 @@ class AotDispatcher:
         self._packed_target_overlap_fast = (
             id(forward_batch),
             id(logits_metadata),
+            id(memory_pools),
+            tuple(exp_specs),
+            kv_pool,
+            len(kv_list),
+            new_kv[0].shape,
+            new_kv[0].sharding,
+            kv_start,
+            kv_start + len(kv_list),
+            tuple(extra_positions),
+            xla_exec,
+            out_handlers,
+            call_bufs,
+            tuple(template_bufs),
+            tuple(template_positions),
+        )
+
+    def call_packed_draft_step(
+        self,
+        forward_batch,
+        memory_pools,
+        logits_metadata,
+        previous_ranked,
+        packed_inputs,
+        page_copy_pairs=None,
+    ):
+        """Zero-flatten fast path for steady-state packed SSD Draft decode steps."""
+        has_copy = page_copy_pairs is not None
+        fast_key = (id(forward_batch), id(logits_metadata), has_copy)
+        fast = self._packed_draft_fast.get(fast_key)
+        if fast is not None:
+            (
+                exp_pools_id,
+                exp_specs,
+                kv_pool,
+                kv_len,
+                exp_kv_shape,
+                exp_kv_sharding,
+                kv_start,
+                kv_end,
+                extra_positions,
+                xla_exec,
+                out_handlers,
+                call_bufs,
+                template_bufs,
+                template_positions,
+            ) = fast
+            kv_list = kv_pool.kv_buffer
+            extras = (
+                (previous_ranked, packed_inputs, page_copy_pairs)
+                if has_copy
+                else (previous_ranked, packed_inputs)
+            )
+            if (
+                id(memory_pools) == exp_pools_id
+                and isinstance(kv_list, list)
+                and len(kv_list) == kv_len
+                and (
+                    kv_list[0].sharding is exp_kv_sharding or kv_list[0].sharding == exp_kv_sharding
+                )
+                and kv_list[0].shape == exp_kv_shape
+                and all(
+                    isinstance(arr, _xc.ArrayImpl)
+                    and arr.shape == spec[0]
+                    and arr.dtype == spec[1]
+                    and arr.weak_type == spec[2]
+                    and (arr.sharding is spec[3] or arr.sharding == spec[3])
+                    and (spec[4] is None or arr.format.layout == spec[4])
+                    for arr, spec in zip(extras, exp_specs)
+                )
+            ):
+                self.last_call_missed = 0
+                for pos, buf in zip(template_positions, template_bufs):
+                    call_bufs[pos] = buf
+                call_bufs[kv_start:kv_end] = kv_list
+                for pos, arr in zip(extra_positions, extras):
+                    call_bufs[pos] = arr
+                try:
+                    results = xla_exec.execute_sharded(call_bufs)
+                finally:
+                    call_bufs[kv_start:kv_end] = [None] * kv_len
+                    for pos in extra_positions:
+                        call_bufs[pos] = None
+                out_flat = results.consume_with_handlers(out_handlers)
+                return out_flat[0], out_flat[1:-1], out_flat[-1]
+
+        ranked, updates, next_decode = self(
+            forward_batch,
+            memory_pools,
+            logits_metadata,
+            previous_ranked,
+            packed_inputs,
+            page_copy_pairs,
+        )
+        self._try_capture_packed_draft_fast(
+            fast_key,
+            forward_batch,
+            memory_pools,
+            logits_metadata,
+            previous_ranked,
+            packed_inputs,
+            page_copy_pairs,
+            updates,
+            next_decode,
+        )
+        return ranked, updates, next_decode
+
+    def _try_capture_packed_draft_fast(
+        self,
+        fast_key,
+        forward_batch,
+        memory_pools,
+        logits_metadata,
+        previous_ranked,
+        packed_inputs,
+        page_copy_pairs,
+        updates,
+        next_decode,
+    ) -> None:
+        has_copy = page_copy_pairs is not None
+        extras = (
+            (previous_ranked, packed_inputs, page_copy_pairs)
+            if has_copy
+            else (previous_ranked, packed_inputs)
+        )
+        if (
+            not self._enabled
+            or not isinstance(next_decode, _xc.ArrayImpl)
+            or not all(isinstance(arr, _xc.ArrayImpl) for arr in extras)
+        ):
+            return
+        pools = getattr(memory_pools, "_pools", None)
+        if not isinstance(pools, dict) or len(pools) != 1 or "token_to_kv_pool" not in pools:
+            return
+        kv_pool = pools["token_to_kv_pool"]
+        kv_list = getattr(kv_pool, "kv_buffer", None)
+        if not isinstance(kv_list, list) or not kv_list:
+            return
+        if isinstance(updates, dict):
+            if set(updates.keys()) != {"token_to_kv_pool"}:
+                return
+            new_kv = updates["token_to_kv_pool"]
+        elif isinstance(updates, list):
+            new_kv = updates
+        else:
+            return
+        if not isinstance(new_kv, list) or len(new_kv) != len(kv_list):
+            return
+        dyn_args = (
+            forward_batch,
+            memory_pools,
+            logits_metadata,
+            previous_ranked,
+            packed_inputs,
+            page_copy_pairs,
+        )
+        dyn_leaves, dyn_tree = jax.tree_util.tree_flatten(dyn_args)
+        key = (
+            dyn_tree,
+            tuple(
+                (
+                    (a.shape, a.dtype, a.weak_type)
+                    if isinstance(a, jax.Array)
+                    else ((aval := jax.typeof(a)).shape, aval.dtype, aval.weak_type)
+                )
+                for a in dyn_leaves
+            ),
+        )
+        entry = self._cache.get(key)
+        if entry is None or entry is _FALLBACK:
+            return
+        (
+            xla_exec,
+            out_handlers,
+            _out_tree,
+            call_bufs,
+            n_static,
+            dyn_kept,
+            dyn_shardings,
+            dyn_layouts,
+            _dyn_copy,
+            _accepted_shardings,
+            _accepted_formats,
+        ) = entry
+        if len(out_handlers) != 2 + len(kv_list):
+            return
+        kv_ids = {id(b): idx for idx, b in enumerate(kv_list)}
+        extra_ids = {id(arr): idx for idx, arr in enumerate(extras)}
+        kv_positions = []
+        extra_positions: list[int | None] = [None] * len(extras)
+        extra_js: list[int | None] = [None] * len(extras)
+        template_bufs = []
+        template_positions = []
+        for j, leaf_idx in enumerate(dyn_kept):
+            leaf = dyn_leaves[leaf_idx]
+            pos = n_static + j
+            if id(leaf) in extra_ids:
+                idx = extra_ids[id(leaf)]
+                extra_positions[idx] = pos
+                extra_js[idx] = j
+            elif id(leaf) in kv_ids:
+                kv_positions.append((kv_ids[id(leaf)], pos))
+            else:
+                if not isinstance(leaf, _xc.ArrayImpl):
+                    return
+                template_positions.append(pos)
+                template_bufs.append(leaf)
+        if any(p is None for p in extra_positions) or len(kv_positions) != len(kv_list):
+            return
+        kv_positions.sort(key=lambda pair: pair[0])
+        kv_start = kv_positions[0][1]
+        if any(pos != kv_start + idx for idx, pos in kv_positions):
+            return
+        exp_specs = []
+        for arr, j in zip(extras, extra_js):
+            assert j is not None
+            if arr.sharding != dyn_shardings[j]:
+                return
+            exp_specs.append((arr.shape, arr.dtype, arr.weak_type, arr.sharding, dyn_layouts[j]))
+        self._packed_draft_fast[fast_key] = (
             id(memory_pools),
             tuple(exp_specs),
             kv_pool,

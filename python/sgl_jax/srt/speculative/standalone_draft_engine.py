@@ -390,14 +390,28 @@ def _dispatch_draft_step(
         )
     step = worker._ssd_step
     with jax.set_mesh(worker.mesh), timing.span("draft.jit_dispatch"):
-        ranked, updates, next_decode = step.dispatcher(
-            forward,
-            runner.memory_pools,
-            metadata,
-            previous_ranked,
-            packed_inputs,
-            page_copy_pairs,
-        )
+        if (
+            packed_inputs is not None
+            and batch.forward_mode.is_decode()
+            and hasattr(step.dispatcher, "call_packed_draft_step")
+        ):
+            ranked, updates, next_decode = step.dispatcher.call_packed_draft_step(
+                forward,
+                runner.memory_pools,
+                metadata,
+                previous_ranked,
+                packed_inputs,
+                page_copy_pairs,
+            )
+        else:
+            ranked, updates, next_decode = step.dispatcher(
+                forward,
+                runner.memory_pools,
+                metadata,
+                previous_ranked,
+                packed_inputs,
+                page_copy_pairs,
+            )
     misses = step.dispatcher.last_call_missed
     runner.memory_pools.replace_all(updates)
     worker._ssd_step_context = _DraftStepContext(batch, forward, metadata, ranked, next_decode)
@@ -862,6 +876,7 @@ class _DraftEngine:
         recovery_token: int | None = None,
         finished: bool = False,
         next_candidate_count: int | None = None,
+        next_plan_candidates: Sequence[int] | None = None,
     ) -> None:
         if timing.enabled():
             timing.event(
@@ -899,6 +914,7 @@ class _DraftEngine:
                     recovery_token,
                     finished,
                     next_candidate_count,
+                    tuple(next_plan_candidates) if next_plan_candidates is not None else None,
                 )
                 self.stats["outcomes_fenced"] += 1
                 if timing.enabled():
@@ -936,6 +952,8 @@ class _DraftEngine:
                         bonus=recovery_token,
                     )
                 state.round_id += 1
+                if next_plan_candidates:
+                    state.plan(list(next_plan_candidates))
                 candidate_count = (
                     len(state.active.stream.candidates)
                     if not state.active.external_candidates
@@ -1186,7 +1204,11 @@ class _DraftEngine:
             ]
 
     def _run_split_steps(
-        self, selected: list[DraftSelection], work: ModelWorkerBatch, page_copy_pairs=None
+        self,
+        selected: list[DraftSelection],
+        work: ModelWorkerBatch,
+        page_copy_pairs=None,
+        deferred_dead: set[DraftNode] | None = None,
     ) -> None:
         """Run a Draft cohort behind an outcome fence."""
         state_keys = {}
@@ -1197,7 +1219,9 @@ class _DraftEngine:
             for state, _request_key in tracked:
                 state.inflight_cohorts += 1
         try:
-            self._run_split_steps_impl(selected, work, page_copy_pairs=page_copy_pairs)
+            self._run_split_steps_impl(
+                selected, work, page_copy_pairs=page_copy_pairs, deferred_dead=deferred_dead
+            )
         finally:
             deferred = []
             with self.condition:
@@ -1216,7 +1240,11 @@ class _DraftEngine:
                     self.commit(request_key, *outcome)
 
     def _run_split_steps_impl(
-        self, selected: list[DraftSelection], work: ModelWorkerBatch, page_copy_pairs=None
+        self,
+        selected: list[DraftSelection],
+        work: ModelWorkerBatch,
+        page_copy_pairs=None,
+        deferred_dead: set[DraftNode] | None = None,
     ) -> None:
         """Queue at most one continuation while collecting/publishing the current step.
 
@@ -1247,6 +1275,12 @@ class _DraftEngine:
                 )
             else:
                 pending, misses = _predict_step_async(self.draft, work)
+        if deferred_dead:
+            release_started = time.perf_counter()
+            self.draft_kv.free_many(deferred_dead)
+            deferred_dead.clear()
+            self.stats["draft_kv_release_us"] += int((time.perf_counter() - release_started) * 1e6)
+            self.stats["draft_kv_release_calls"] += 1
         for depth in range(self.draft_tokens + 1):
             following = None
             next_pending = None
@@ -1380,13 +1414,21 @@ class _DraftEngine:
                         )
                 live = self._live_nodes()
                 dead = owned - live
+                deferred_dead: set[DraftNode] | None = None
                 if dead:
-                    release_started = time.perf_counter()
-                    self.draft_kv.free_many(dead)
-                    self.stats["draft_kv_release_us"] += int(
-                        (time.perf_counter() - release_started) * 1e6
-                    )
-                    self.stats["draft_kv_release_calls"] += 1
+                    if (
+                        len(owned) + self.draft_batch_limit < self.draft_pool.size
+                        and self.draft_allocator.available_size()
+                        > self.draft_batch_limit * self.draft_allocator.page_size * 4
+                    ):
+                        deferred_dead = dead
+                    else:
+                        release_started = time.perf_counter()
+                        self.draft_kv.free_many(dead)
+                        self.stats["draft_kv_release_us"] += int(
+                            (time.perf_counter() - release_started) * 1e6
+                        )
+                        self.stats["draft_kv_release_calls"] += 1
                 owned.intersection_update(live)
                 selected: list[DraftSelection] = []
                 inputs: list[list[int]] = []
@@ -1406,6 +1448,10 @@ class _DraftEngine:
                             break
                         inherit_started = time.perf_counter()
                         initialized = self.draft_kv.initialize(node)
+                        if not initialized and deferred_dead:
+                            self.draft_kv.free_many(deferred_dead)
+                            deferred_dead = None
+                            initialized = self.draft_kv.initialize(node)
                         self.stats["draft_prefix_inherit_us"] += int(
                             (time.perf_counter() - inherit_started) * 1e6
                         )
@@ -1439,6 +1485,9 @@ class _DraftEngine:
                 for request_key in dict.fromkeys(item[0] for item in selected):
                     self.requests[request_key] = self.requests.pop(request_key)
                 if not selected:
+                    if deferred_dead:
+                        self.draft_kv.free_many(deferred_dead)
+                        deferred_dead = None
                     self.producer_phase = "idle"
                     with (
                         jax.profiler.TraceAnnotation("standalone/ssd/draft/wait_for_work"),
@@ -1513,6 +1562,10 @@ class _DraftEngine:
                         (time.perf_counter() - reserve_started) * 1e6
                     )
                     self.stats["draft_kv_reserve_calls"] += 1
+                    if slots is None and deferred_dead:
+                        self.draft_kv.free_many(deferred_dead)
+                        deferred_dead = None
+                        slots = self.draft_kv.allocate(nodes, inputs)
                     if slots is None:
                         raise RuntimeError("Draft KV exhausted")
                     rows = np.array([node.req_pool_idx for node in nodes], dtype=np.int32)
@@ -1526,8 +1579,12 @@ class _DraftEngine:
                         decode=all(len(ids) == 1 for ids in inputs),
                         allocated_ends=[len(node.processed) for node in nodes],
                     )
-                self._run_split_steps(selected, work, page_copy_pairs=page_copy_pairs)
+                self._run_split_steps(
+                    selected, work, page_copy_pairs=page_copy_pairs, deferred_dead=deferred_dead
+                )
             except Exception:
+                if deferred_dead:
+                    self.draft_kv.free_many(deferred_dead)
                 logger.exception("SSD draft batch failed")
                 with self.condition:
                     for node in nodes:

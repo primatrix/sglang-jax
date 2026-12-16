@@ -52,6 +52,7 @@ class OutcomeMessage:
     recovery_token: int | None
     finished: bool
     next_candidate_count: int | None = None
+    next_plan_candidates: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)

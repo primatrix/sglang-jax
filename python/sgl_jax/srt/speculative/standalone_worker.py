@@ -589,35 +589,6 @@ class StandaloneWorker:
             return
 
         expected_round = state.round_id
-        deadline = time.perf_counter() + wait_budget_s
-        extracted: dict[tuple[int, int], tuple[int, ...]] = {}
-        with self.condition:
-            while True:
-                if (
-                    self.stopping
-                    or self.requests.get(req.rid) is not state
-                    or state.round_id != expected_round
-                    or state.failed
-                ):
-                    return
-                extracted = _extract_overlap_branches(
-                    state.branch_candidates, prev_candidates, self.draft_tokens
-                )
-                if len(extracted) >= width:
-                    break
-                if hasattr(prev_ids, "is_ready") and prev_ids.is_ready():
-                    return
-                left = deadline - time.perf_counter()
-                if left <= 0:
-                    break
-                self.condition.wait(timeout=min(left, 0.0005))
-
-        # Never launch with a partial branch table or after Round N already finished.
-        if len(extracted) < width:
-            return
-        if hasattr(prev_ids, "is_ready") and prev_ids.is_ready():
-            return
-
         extra_page_base: int | None = None
         if needs_extra_page:
             extra_slots = allocator.alloc(page_size)
@@ -625,7 +596,11 @@ class StandaloneWorker:
                 return
             extra_page_base = int(extra_slots[0])
 
+        launched = False
         try:
+            # Pre-build slot_table and upload packed_base BEFORE sleeping for
+            # Draft so that waking up only needs the tiny branch_table upload +
+            # overlap_jit_dispatch (~0.35 ms off the post-Draft critical path).
             slot_len = 2 * width - 1
             slot_table = np.empty(slot_len, dtype=np.int32)
             req_to_token = pool.req_to_token
@@ -678,16 +653,42 @@ class StandaloneWorker:
                     extra_page_id=extra_page_id,
                 )
             if direct_base is None:
-                if extra_page_base is not None:
-                    allocator.free(np.array([extra_page_base], dtype=np.int32))
                 return
             prepared, _, logits_metadata, packed_base = direct_base
+
+            deadline = time.perf_counter() + wait_budget_s
+            extracted: dict[tuple[int, int], tuple[int, ...]] = {}
+            with self.condition:
+                while True:
+                    if (
+                        self.stopping
+                        or self.requests.get(req.rid) is not state
+                        or state.round_id != expected_round
+                        or state.failed
+                    ):
+                        return
+                    extracted = _extract_overlap_branches(
+                        state.branch_candidates, prev_candidates, self.draft_tokens
+                    )
+                    if len(extracted) >= width:
+                        break
+                    if hasattr(prev_ids, "is_ready") and prev_ids.is_ready():
+                        return
+                    left = deadline - time.perf_counter()
+                    if left <= 0:
+                        break
+                    self.condition.wait(timeout=min(left, 0.0005))
+
+            # Never launch with a partial branch table or after Round N already finished.
+            if len(extracted) < width:
+                return
+            if hasattr(prev_ids, "is_ready") and prev_ids.is_ready():
+                return
+
             table_dev, expected_recoveries, selected_branches = prepare_overlap_branch_table(
                 self.target, prev_candidates, extracted, self.draft_tokens, slot_table
             )
             if len(expected_recoveries) < width:
-                if extra_page_base is not None:
-                    allocator.free(np.array([extra_page_base], dtype=np.int32))
                 return
             next_bid = acc_global_bid()
             next_ids, next_misses = predict_fused_verify_overlap(
@@ -699,10 +700,10 @@ class StandaloneWorker:
                 table_dev,
                 width=width,
             )
-        except Exception:
-            if extra_page_base is not None:
+            launched = True
+        finally:
+            if not launched and extra_page_base is not None:
                 allocator.free(np.array([extra_page_base], dtype=np.int32))
-            raise
         self._pending_overlap = _PendingOverlap(
             rid=req.rid,
             round_id=expected_round + 1,
@@ -1028,7 +1029,6 @@ class StandaloneWorker:
         info.seq_lens_sum += committed_count - 1
         req.kv_committed_len = req.kv_allocated_len = keep
         early_command = None
-        early_plan = None
         with self.condition:
             state = self.requests.get(req.rid)
             if state is not None and output_tokens is not None:
@@ -1042,16 +1042,7 @@ class StandaloneWorker:
                     tokens_tuple = tuple(int(token) for token in output_tokens)
                     next_limit = self._next_candidate_count(req)
                     req_finished = getattr(req, "finished", lambda: False)()
-                    early_command = OutcomeMessage(
-                        state.key,
-                        state.round_id,
-                        tokens_tuple,
-                        state.pending_outcome[0] if state.pending_outcome is not None else None,
-                        state.pending_outcome[1] if state.pending_outcome is not None else None,
-                        req_finished,
-                        next_limit,
-                    )
-                    state.outcome_sent_round = state.round_id
+                    plan_cands: tuple[int, ...] | None = None
                     if self._pending_overlap is not None and not req_finished and next_limit > 0:
                         next_cands = (
                             state.candidates[len(tokens_tuple) :]
@@ -1063,33 +1054,33 @@ class StandaloneWorker:
                             next_cands = branch
                         if len(next_cands) >= next_limit:
                             plan_cands = tuple(next_cands[:next_limit])
-                            next_round = state.round_id + 1
-                            early_plan = PlanBatchRequest(
-                                (PlanRequest(state.key, next_round, plan_cands),)
-                            )
-                            state.plan_sent_round = next_round
+                            state.plan_sent_round = state.round_id + 1
                             state.plan_sent_candidates = plan_cands
+                    early_command = OutcomeMessage(
+                        state.key,
+                        state.round_id,
+                        tokens_tuple,
+                        state.pending_outcome[0] if state.pending_outcome is not None else None,
+                        state.pending_outcome[1] if state.pending_outcome is not None else None,
+                        req_finished,
+                        next_limit,
+                        plan_cands,
+                    )
+                    state.outcome_sent_round = state.round_id
             self.stats["accepted_candidates"] += min(committed_count, accepted_count)
         if early_command is not None:
             self.stats["ssd_early_outcome_sends"] += 1
+            if early_command.next_plan_candidates is not None:
+                self.stats["ssd_early_plan_sends"] = self.stats.get("ssd_early_plan_sends", 0) + 1
             if timing.enabled():
                 timing.event(
                     "target.outcome_send",
                     **timing.identity(early_command.key, early_command.round_id),
                     accepted_length=early_command.accepted_length,
                     bonus=early_command.recovery_token,
+                    bundled_plan=early_command.next_plan_candidates is not None,
                 )
             self.transport.send(early_command)
-        if early_plan is not None:
-            self.stats["ssd_early_plan_sends"] = self.stats.get("ssd_early_plan_sends", 0) + 1
-            if timing.enabled():
-                req0 = early_plan.requests[0]
-                timing.event(
-                    "target.plan_send",
-                    **timing.identity(req0.key, req0.round_id),
-                    early=True,
-                )
-            self.transport.send(early_plan)
 
     def profile_draft(
         self,
