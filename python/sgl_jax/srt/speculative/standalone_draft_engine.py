@@ -433,6 +433,77 @@ def _copy_draft_pages_impl(
     ]
 
 
+def _build_copy_draft_pages_fn(
+    *,
+    sources_are_sorted: bool,
+    destinations_are_sorted: bool,
+    sources_unique: bool,
+    destinations_unique: bool,
+):
+    @partial(jax.jit, donate_argnums=(0,))
+    @jax.named_scope("standalone/ssd/kv/copy_private_pages")
+    def _copy_pairs(buffers, pairs):
+        sources = pairs[0]
+        destinations = pairs[1]
+        return [
+            buffer.at[destinations].set(
+                buffer.at[sources].get(
+                    out_sharding=NamedSharding(
+                        jax.typeof(buffer).sharding.mesh,
+                        P(None, *jax.typeof(buffer).sharding.spec[1:]),
+                    ),
+                    indices_are_sorted=sources_are_sorted,
+                    unique_indices=sources_unique,
+                ),
+                out_sharding=jax.typeof(buffer).sharding,
+                indices_are_sorted=destinations_are_sorted,
+                unique_indices=destinations_unique,
+            )
+            for buffer in buffers
+        ]
+
+    return _copy_pairs
+
+
+def _copy_draft_pages_aot(worker, buffers, pairs_host):
+    """Dispatch private-tail copies through AotDispatcher with a single H2D transfer."""
+    from sgl_jax.srt.model_executor.aot_dispatch import AotDispatcher
+
+    sources = pairs_host[0]
+    destinations = pairs_host[1]
+    flags = (
+        bool(np.all(sources[:-1] <= sources[1:])),
+        bool(np.all(destinations[:-1] <= destinations[1:])),
+        len(np.unique(sources)) == len(sources),
+        len(np.unique(destinations)) == len(destinations),
+    )
+    dispatchers = getattr(worker, "_ssd_page_copy_dispatchers", None)
+    if dispatchers is None:
+        dispatchers = worker._ssd_page_copy_dispatchers = {}
+    dispatcher = dispatchers.get(flags)
+    if dispatcher is None:
+        fn = _build_copy_draft_pages_fn(
+            sources_are_sorted=flags[0],
+            destinations_are_sorted=flags[1],
+            sources_unique=flags[2],
+            destinations_unique=flags[3],
+        )
+        dispatcher = dispatchers[flags] = AotDispatcher(
+            fn,
+            stable_call_args=(),
+            stable_flat_args=(),
+            name="ssd-draft-page-copy",
+            always_enable=True,
+        )
+    sharding = getattr(worker, "_ssd_page_copy_sharding", None)
+    if sharding is None:
+        sharding = worker._ssd_page_copy_sharding = NamedSharding(worker.mesh, P())
+    pairs_dev = jax.device_put(pairs_host, sharding)
+    with jax.set_mesh(worker.mesh):
+        out = dispatcher(buffers, pairs_dev)
+    return out, dispatcher.last_call_missed
+
+
 def _copy_draft_pages(buffers, sources, destinations):
     """Dispatch the copy with safe scatter fast-path promises."""
     sources = np.asarray(sources)
@@ -961,15 +1032,19 @@ class _DraftEngine:
     def _candidate_limit(self, state: DraftRequest, node: DraftNode) -> int:
         if node.prefetched:
             return 0
-        # A branch already knows its recovery/bonus token: three forwards
-        # produce the next three candidates. Only the active path needs an
-        # extra prediction to construct its all-accepted outcome branch.
+        # Produce an extra bonus prediction whenever the all-accepted branch is
+        # enabled, for both active and outcome branches. Pre-seeding the bonus
+        # inside the branch cohort lets a promoted branch launch the next branch
+        # cohort immediately without a separate BS=1 restart.
         limit = self.draft_tokens
-        if node is state.active:
-            window = len(state.window) if state.window is not None else self.draft_tokens
-            lengths = state.branch_accept_lengths
-            if lengths is None or window in lengths:
-                limit = max(limit, window + 1)
+        window = (
+            len(state.window)
+            if node is state.active and state.window is not None
+            else self.draft_tokens
+        )
+        lengths = state.branch_accept_lengths
+        if lengths is None or window in lengths:
+            limit = max(limit, window + 1)
         return min(self.capacity, limit)
 
     def _ready_for_branch_cohort(self, state: DraftRequest) -> bool:
@@ -1348,10 +1423,6 @@ class _DraftEngine:
                         timing.span("draft.copy_kv"),
                     ):
                         if copies:
-                            from sgl_jax.srt.speculative.draft_extend_fused import (
-                                _count_pjit_cpp_cache_miss,
-                            )
-
                             copy_started = time.perf_counter()
                             runner = self.draft.model_runner
                             bucket = 1 << (len(copies) - 1).bit_length()
@@ -1362,16 +1433,12 @@ class _DraftEngine:
                                 ((0, bucket - len(pairs)), (0, 0)),
                                 constant_values=0,
                             )
-                            sources, destinations = padded.T
-                            with (
-                                jax.set_mesh(self.draft.mesh),
-                                _count_pjit_cpp_cache_miss() as count,
-                            ):
-                                buffers = _copy_draft_pages(
-                                    runner.token_to_kv_pool.kv_buffer, sources, destinations
-                                )
+                            pairs_host = np.ascontiguousarray(padded.T)
+                            buffers, copy_misses = _copy_draft_pages_aot(
+                                self.draft, runner.token_to_kv_pool.kv_buffer, pairs_host
+                            )
                             runner.memory_pools.replace_all(buffers)
-                            self.stats["draft_compile_misses"] += count()
+                            self.stats["draft_compile_misses"] += copy_misses
                             self.stats["draft_copied_tail_pages"] += len(copies)
                             self.stats["draft_private_copy_dispatch_us"] += int(
                                 (time.perf_counter() - copy_started) * 1e6
@@ -1456,7 +1523,11 @@ class _DraftEngine:
                                 tuple(islice(node.stream.candidates, self.draft_tokens)),
                             )
                         )
-                    elif end == position and node is not state.active:
+                    elif (
+                        end == position
+                        and node is not state.active
+                        and node.stream.ahead <= self.draft_tokens
+                    ):
                         branch_publications.append(
                             (
                                 request_key,

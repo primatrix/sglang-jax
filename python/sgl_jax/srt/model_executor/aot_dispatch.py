@@ -34,6 +34,7 @@ import logging
 import os
 
 import jax
+from jax._src.interpreters import pxla
 from jax._src.lib import xla_client as _xc
 
 from sgl_jax.srt.utils.common_utils import get_bool_env_var
@@ -166,7 +167,9 @@ class AotDispatcher:
         self.last_call_missed = 0
         if self._enabled is False:
             return self._jit_fn(*self._stable_call_args, *dyn_args)
-        if tuple(id(a) for a in self._stable_flat_args) != self._stable_ids:
+        if any(
+            id(a) != expected_id for a, expected_id in zip(self._stable_flat_args, self._stable_ids)
+        ):
             logger.info("[aot-dispatch:%s] stable args replaced; recompiling", self._name)
             self._stable_ids = tuple(id(a) for a in self._stable_flat_args)
             self._cache.clear()
@@ -196,23 +199,41 @@ class AotDispatcher:
             xla_exec,
             out_handlers,
             out_tree,
-            static_bufs,
+            call_bufs,
+            n_static,
             dyn_kept,
             dyn_shardings,
             dyn_layouts,
             dyn_copy,
         ) = entry
-        from jax._src.interpreters import pxla
-
-        dyn_bufs = pxla.shard_args(
-            dyn_shardings, dyn_layouts, dyn_copy, [dyn_leaves[i] for i in dyn_kept]
-        )
-        results = xla_exec.execute_sharded(static_bufs + list(dyn_bufs))
+        n_dyn = len(dyn_kept)
+        direct = True
+        for j in range(n_dyn):
+            a = dyn_leaves[dyn_kept[j]]
+            exp_s = dyn_shardings[j]
+            exp_l = dyn_layouts[j]
+            if (
+                isinstance(a, _xc.ArrayImpl)
+                and (a.sharding is exp_s or a.sharding == exp_s)
+                and (exp_l is None or a.format.layout == exp_l)
+            ):
+                call_bufs[n_static + j] = a
+            else:
+                direct = False
+                break
+        if not direct:
+            dyn_bufs = pxla.shard_args(
+                dyn_shardings, dyn_layouts, dyn_copy, [dyn_leaves[i] for i in dyn_kept]
+            )
+            call_bufs[n_static:] = dyn_bufs
+        try:
+            results = xla_exec.execute_sharded(call_bufs)
+        finally:
+            call_bufs[n_static:] = [None] * n_dyn
         out_flat = results.consume_with_handlers(out_handlers)
         return jax.tree_util.tree_unflatten(out_tree, out_flat)
 
     def _compile_and_first_call(self, key, dyn_args):
-        from jax._src.interpreters import pxla
 
         if self._enabled is None:
             n_flat = len(jax.tree_util.tree_leaves((self._stable_flat_args + dyn_args, {})))
@@ -271,15 +292,18 @@ class AotDispatcher:
                 [args_flat[i] for i in kept[:n_static]],
             )
         )
+        dyn_kept_rel = tuple(i - n_stable for i in dyn_kept)
+        call_bufs = static_bufs + [None] * len(dyn_kept_rel)
         self._cache[key] = (
             unsafe.xla_executable,
             unsafe.out_handler.handlers,
             compiled._params.out_tree,
-            static_bufs,
-            [i - n_stable for i in dyn_kept],
-            shardings[n_static:],
-            layouts[n_static:],
-            [_xc.ArrayCopySemantics.REUSE_INPUT] * len(dyn_kept),
+            call_bufs,
+            n_static,
+            dyn_kept_rel,
+            tuple(shardings[n_static:]),
+            tuple(layouts[n_static:]),
+            [_xc.ArrayCopySemantics.REUSE_INPUT] * len(dyn_kept_rel),
         )
         logger.info(
             "[aot-dispatch:%s] compiled shape key (%d stable + %d dyn kept args)",

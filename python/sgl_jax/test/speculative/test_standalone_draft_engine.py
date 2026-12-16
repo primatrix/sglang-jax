@@ -1061,14 +1061,13 @@ def test_split_step_budgets_and_branch_candidates(monkeypatch, lengths, main_ste
     state.prepare_branches(worker.capacity)
     assert set(key[0] for key in state.branches) == set(range(4) if lengths is None else lengths)
     for (accepted, correction), node in state.branches.items():
-        assert advance(node) == 3
-        assert list(node.stream.candidates) == [correction + 1, correction + 2, correction + 3]
+        assert advance(node) == main_steps
+        assert list(node.stream.candidates) == [correction + i for i in range(1, main_steps + 1)]
         assert node.processed == [
             10,
             *[11, 12, 13][:accepted],
             correction,
-            correction + 1,
-            correction + 2,
+            *[correction + i for i in range(1, main_steps)],
         ]
     worker.draft_kv.free_many(state.nodes())
     assert not worker.draft_kv.references
@@ -1134,11 +1133,11 @@ def test_split_step_failure_drains_and_recovers_kv(monkeypatch, failure):
 def test_mixed_batch_drops_completed_branch_before_main_bonus_step(monkeypatch):
     worker = bare_worker()
     state = worker.requests["r"]
-    branch = DraftNode(DraftStream([10, 99], 4))
-    state.branches[0, 99] = branch
-    state.plan([11, 12, 13])
-    state.branches[0, 99] = branch
+    other = DraftRequest(DraftNode(DraftStream([20], 4)))
+    other.branch_accept_lengths = (2,)
+    worker.requests["other"] = other
     monkeypatch.setattr(state, "prepare_branches", lambda capacity, **kwargs: 0)
+    monkeypatch.setattr(other, "prepare_branches", lambda capacity, **kwargs: 0)
     batches = []
     collected = []
 
@@ -1170,12 +1169,13 @@ def test_mixed_batch_drops_completed_branch_before_main_bonus_step(monkeypatch):
     try:
         with worker.condition:
             assert worker.condition.wait_for(
-                lambda: state.active.stream.ahead == 4 and branch.stream.ahead == 3, timeout=5
+                lambda: state.active.stream.ahead == 4 and other.active.stream.ahead == 3,
+                timeout=5,
             )
-            active_row, branch_row = state.active.req_pool_idx, branch.req_pool_idx
-            assert batches == [(active_row, branch_row)] * 3 + [(active_row,)]
+            active_row, other_row = state.active.req_pool_idx, other.active.req_pool_idx
+            assert batches == [(active_row, other_row)] * 3 + [(active_row,)]
             assert list(state.active.stream.candidates) == [11, 12, 13, 14]
-            assert list(branch.stream.candidates) == [100, 101, 102]
+            assert list(other.active.stream.candidates) == [21, 22, 23]
             assert worker.stats["draft_cohort_compactions"] == 1
     finally:
         worker.close()
@@ -1939,15 +1939,65 @@ def test_promoted_window_seeds_bonus_then_batches_all_four_branches(monkeypatch,
         with worker.condition:
             assert worker.condition.wait_for(
                 lambda: len(state.branches) == 4
-                and all(branch.stream.ahead == 3 for branch in state.branches.values()),
+                and all(branch.stream.ahead == 4 for branch in state.branches.values()),
                 timeout=5,
             )
             branch_rows = tuple(branch.req_pool_idx for branch in state.branches.values())
-            assert batches == [(node.req_pool_idx,), *[branch_rows] * 3]
+            assert batches == [(node.req_pool_idx,), *[branch_rows] * 4]
             for (_accepted, bonus), branch in state.branches.items():
-                assert list(branch.stream.candidates) == [bonus + 1, bonus + 2, bonus + 3]
+                assert list(branch.stream.candidates) == [
+                    bonus + 1,
+                    bonus + 2,
+                    bonus + 3,
+                    bonus + 4,
+                ]
     finally:
         worker.close()
+    assert not worker.draft_kv.references
+    assert worker.draft_allocator.available_size() == 512
+
+
+def test_promoted_branch_with_preseeded_bonus_skips_bs1_restart(monkeypatch):
+    worker = bare_worker()
+    state = worker.requests["r"]
+    node = state.active
+    assert worker.draft_kv.initialize(node)
+    assert worker.draft_kv.allocate([node], [[10, 11, 12, 13]]) is not None
+    for position, token in enumerate([11, 12, 13, 14], 1):
+        node.stream.publish(0, position, token)
+        node.predictions[position] = (token, token + 100)
+    worker.plan("r", 0, [11, 12, 13])
+    assert len(state.branches) == 4
+    assert all(not branch.prefetched for branch in state.branches.values())
+    batches = []
+
+    def predict(draft, batch, previous=None):
+        batches.append(tuple(batch.req_pool_indices[: batch.real_bs]))
+        if previous is None:
+            ends = (
+                np.cumsum(batch.extend_seq_lens[: batch.real_bs]) - 1
+                if batch.extend_seq_lens is not None
+                else np.arange(batch.real_bs)
+            )
+            tokens = batch.input_ids[ends] + 1
+        else:
+            tokens = previous[:, 0] + 1
+        return np.stack([tokens, tokens + 100], axis=1), 0
+
+    monkeypatch.setattr(module, "_predict_step_async", predict)
+    worker.producer = threading.Thread(target=worker._produce)
+    worker.producer.start()
+    try:
+        with worker.condition:
+            assert worker.condition.wait_for(
+                lambda: all(branch.stream.ahead == 4 for branch in state.branches.values()),
+                timeout=5,
+            )
+            branch_rows = tuple(branch.req_pool_idx for branch in state.branches.values())
+            assert batches == [branch_rows] * 4
+    finally:
+        worker.close()
+        worker.draft_kv.free(node)
     assert not worker.draft_kv.references
     assert worker.draft_allocator.available_size() == 512
 
