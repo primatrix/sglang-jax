@@ -288,11 +288,16 @@ class AotDispatcher:
                 and packed_inputs.shape == exp_packed_shape
                 and packed_inputs.dtype == exp_packed_dtype
                 and packed_inputs.weak_type == exp_packed_weak
-                and packed_inputs.sharding is exp_packed_sharding
+                and (
+                    packed_inputs.sharding is exp_packed_sharding
+                    or packed_inputs.sharding == exp_packed_sharding
+                )
                 and (exp_packed_layout is None or packed_inputs.format.layout == exp_packed_layout)
                 and isinstance(kv_list, list)
                 and len(kv_list) == kv_len
-                and kv_list[0].sharding is exp_kv_sharding
+                and (
+                    kv_list[0].sharding is exp_kv_sharding or kv_list[0].sharding == exp_kv_sharding
+                )
                 and kv_list[0].shape == exp_kv_shape
             ):
                 self.last_call_missed = 0
@@ -352,14 +357,16 @@ class AotDispatcher:
                 and id(memory_pools) == exp_pools_id
                 and isinstance(kv_list, list)
                 and len(kv_list) == kv_len
-                and kv_list[0].sharding is exp_kv_sharding
+                and (
+                    kv_list[0].sharding is exp_kv_sharding or kv_list[0].sharding == exp_kv_sharding
+                )
                 and kv_list[0].shape == exp_kv_shape
                 and all(
                     isinstance(arr, _xc.ArrayImpl)
                     and arr.shape == spec[0]
                     and arr.dtype == spec[1]
                     and arr.weak_type == spec[2]
-                    and arr.sharding is spec[3]
+                    and (arr.sharding is spec[3] or arr.sharding == spec[3])
                     and (spec[4] is None or arr.format.layout == spec[4])
                     for arr, spec in zip(extras, exp_specs)
                 )
