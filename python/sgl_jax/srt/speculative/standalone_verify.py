@@ -365,3 +365,79 @@ def predict_fused_verify(worker, batch, logits_metadata, packed_inputs=None):
     with timing.span("target.prefetch_predictions"):
         predictions.copy_to_host_async()
     return predictions, misses
+
+
+def prepare_overlap_branch_table(
+    worker,
+    prev_candidates: list[int] | tuple[int, ...],
+    branches: dict[tuple[int, int], tuple[int, ...]],
+    draft_tokens: int,
+):
+    """Pack Round N candidates + Round N+1 4-branch lookup table onto device."""
+    width = draft_tokens + 1
+    total = 2 * width + width * draft_tokens
+    table = np.full(total, -1, dtype=np.int32)
+    table[:draft_tokens] = prev_candidates
+    expected_recoveries: dict[int, int] = {}
+    selected_branches: dict[int, tuple[int, ...]] = {}
+    for (acc_len, recovery), cands in branches.items():
+        if (
+            0 <= acc_len < width
+            and len(cands) >= draft_tokens
+            and acc_len not in expected_recoveries
+        ):
+            expected_recoveries[acc_len] = int(recovery)
+            selected_branches[acc_len] = tuple(int(t) for t in cands[:draft_tokens])
+            table[width + acc_len] = int(recovery)
+            start = 2 * width + acc_len * draft_tokens
+            table[start : start + draft_tokens] = selected_branches[acc_len]
+    cache = getattr(worker, "_standalone_verify_metadata_cache", None)
+    if cache is None:
+        cache = worker._standalone_verify_metadata_cache = VerifyMetadataCache()
+    table_dev = cache.upload(
+        table, cache._data_sharding(worker.mesh), "overlap_branch_table", owned=True
+    )
+    return table_dev, expected_recoveries, selected_branches
+
+
+def predict_fused_verify_overlap(
+    worker,
+    batch,
+    logits_metadata,
+    packed_base,
+    prev_predictions,
+    branch_table,
+    *,
+    width: int,
+):
+    """Submit a speculative Overlap-1 Target verify step while Round N is in flight."""
+    from sgl_jax.srt.speculative.draft_extend_fused import (
+        _build_standalone_target_overlap_step,
+    )
+
+    runner = worker.model_runner
+    steps = getattr(worker, "_ssd_target_overlap_steps", None)
+    if steps is None:
+        steps = worker._ssd_target_overlap_steps = {}
+    step = steps.get(width)
+    if step is None:
+        step = steps[width] = _AotStep(
+            _build_standalone_target_overlap_step(width),
+            worker,
+            f"ssd-target-overlap-w{width}",
+        )
+    with jax.set_mesh(worker.mesh), timing.span("target.overlap_jit_dispatch"):
+        predictions, updates = step.dispatcher(
+            batch.forward_batch,
+            runner.memory_pools,
+            logits_metadata,
+            packed_base,
+            prev_predictions,
+            branch_table,
+        )
+    misses = step.dispatcher.last_call_missed
+    with timing.span("target.overlap_install_kv"):
+        runner.memory_pools.replace_all(updates)
+    with timing.span("target.overlap_prefetch_predictions"):
+        predictions.copy_to_host_async()
+    return predictions, misses

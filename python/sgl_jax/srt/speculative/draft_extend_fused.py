@@ -957,6 +957,91 @@ def _build_standalone_target_step():
     return standalone_target_step
 
 
+@jax.named_scope("standalone/ssd/target/resolve_overlap_branch")
+def _resolve_ssd_overlap_packed(
+    packed_base, prev_predictions, branch_table, *, n: int, bs: int, width: int
+):
+    """Resolve Round N+1's packed Target inputs on device from Round N's predictions.
+
+    ``branch_table`` layout (1D int32 of length ``2 * width + width * k``, ``k = width - 1``):
+      - ``[0 : k]``                 : Round N's ``k`` draft candidates
+      - ``[width : 2 * width]``     : expected recovery token per ``acc_len`` (``-1`` if absent)
+      - ``[2 * width : ...]``       : ``width * k`` draft candidates for ``acc_len = 0 .. k``
+
+    ``packed_base`` is the Round N+1 packed buffer assuming ``acc_len == 0`` (strictly
+    intra-page so ``page_indices`` is invariant across ``acc_len``). If the actual recovery
+    token does not match ``expected_recovery[acc_len]``, ``out_cache_loc`` is masked to ``-1``
+    so the KV cache remains completely untouched and Host can cleanly discard and replay.
+    """
+    k = width - 1
+    orig_sharding = jax.typeof(packed_base).sharding
+    mesh = orig_sharding.mesh if isinstance(orig_sharding, NamedSharding) else None
+    if mesh is not None and not mesh.empty:
+        replicated = NamedSharding(mesh, P())
+        p_base = jax.sharding.reshard(packed_base, replicated)
+        p_prev = jax.sharding.reshard(prev_predictions, replicated)
+        p_table = jax.sharding.reshard(branch_table, replicated)
+    else:
+        p_base, p_prev, p_table = packed_base, prev_predictions, branch_table
+
+    prev_cands = p_table[:k]
+    prev_preds = p_prev[:width]
+    matches = prev_cands == prev_preds[:k]
+    acc_len = jnp.sum(jnp.cumprod(matches.astype(jnp.int32)))
+    actual_recovery = prev_preds[acc_len]
+
+    expected_rec = p_table[width + acc_len]
+    hit = (expected_rec >= 0) & (actual_recovery == expected_rec)
+    selected_cands = jax.lax.dynamic_slice(p_table, (2 * width + acc_len * k,), (k,))
+    next_tokens = jnp.concatenate([actual_recovery[None], selected_cands], axis=0)
+
+    patched = p_base.at[0:width].set(next_tokens)
+    patched = patched.at[n : n + width].set(p_base[n : n + width] + acc_len)
+    shifted_slots = p_base[2 * n : 2 * n + width] + acc_len
+    masked_slots = jnp.where(hit, shifted_slots, jnp.int32(-1))
+    patched = patched.at[2 * n : 2 * n + width].set(masked_slots)
+    patched = patched.at[3 * n].set(p_base[3 * n] + acc_len)
+    patched = patched.at[3 * n + 2 * bs].set(p_base[3 * n + 2 * bs] + acc_len)
+
+    if mesh is not None and not mesh.empty:
+        patched = jax.sharding.reshard(patched, orig_sharding)
+    return patched
+
+
+def _build_standalone_target_overlap_step(width: int):
+    """Speculative Overlap-1 Target verify step resolving branches on device."""
+
+    @partial(jax.jit, donate_argnames=["memory_pools"], static_argnames=["model_state_def"])
+    @jax.named_scope("standalone/ssd/target/overlap_forward_and_select")
+    def standalone_target_overlap_step(
+        model_def,
+        model_state_def,
+        model_leaves,
+        forward_batch,
+        memory_pools,
+        logits_metadata,
+        packed_base,
+        prev_predictions,
+        branch_table,
+    ):
+        n = forward_batch.input_ids.shape[0]
+        bs = forward_batch.seq_lens.shape[0]
+        packed = _resolve_ssd_overlap_packed(
+            packed_base, prev_predictions, branch_table, n=n, bs=bs, width=width
+        )
+        forward_batch, logits_metadata = _unpack_standalone_verify(
+            forward_batch, logits_metadata, packed
+        )
+        state = jax.tree_util.tree_unflatten(model_state_def, model_leaves)
+        model = nnx.merge(model_def, state)
+        output, updates, _, _ = model(forward_batch, memory_pools, logits_metadata)
+        with jax.named_scope("greedy_predictions"):
+            predictions = jnp.argmax(output.next_token_logits, axis=-1)
+        return predictions, updates
+
+    return standalone_target_overlap_step
+
+
 @jax.named_scope("standalone/ssd/target/unpack_metadata")
 def _unpack_standalone_verify(forward, logits, packed):
     """Restore dynamic metadata using the same builders as EAGLE3."""

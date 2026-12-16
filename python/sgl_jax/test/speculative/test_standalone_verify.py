@@ -844,3 +844,485 @@ def test_update_running_batch_flushes_deferred_ssd_output_before_retract():
         "prepare_for_decode",
     ]
     assert sched._pending_ssd_postprocess is None
+
+
+@pytest.mark.parametrize(
+    "acc_len,miss",
+    [(0, False), (1, False), (2, False), (3, False), (1, True), (3, True)],
+)
+def test_overlap_resolve_packed_matches_synchronous_and_masks_miss(acc_len, miss):
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    from sgl_jax.srt.speculative.draft_extend_fused import (
+        _resolve_ssd_overlap_packed,
+        _unpack_standalone_verify,
+    )
+    from sgl_jax.srt.speculative.standalone_verify import prepare_overlap_branch_table
+
+    mesh = Mesh(
+        np.asarray(jax.devices()[:2]).reshape(1, 2),
+        ("data", "tensor"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),
+    )
+    page_size = 16
+    backend = FlashAttention(8, 2, 8, page_size=page_size, mesh=mesh)
+    runner = SimpleNamespace(
+        mesh=mesh,
+        attn_backend=backend,
+        server_args=SimpleNamespace(enable_lora=False),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"])),
+    )
+    pool = SimpleNamespace(req_to_token=np.arange(32 * 128, dtype=np.int32).reshape(32, 128))
+    worker = SimpleNamespace(
+        mesh=mesh,
+        model_runner=runner,
+        get_memory_pool=lambda: (pool, SimpleNamespace(page_size=page_size)),
+        get_precompile_paddings=lambda: ([4, 8, 16], [1, 2, 4], [128, 256, 512]),
+    )
+    row = 2
+    s0 = 3  # anchor end; Round N verifies [2, 3, 4, 5], all intra-page for page_size=16
+    base_slot = int(pool.req_to_token[row, s0 - 1])
+    prev_cands = [11, 12, 13]
+    actual_rec = 99 if miss else (50 + acc_len)
+    prev_preds = prev_cands[:acc_len] + [actual_rec] + [0] * (3 - acc_len)
+    branches = {(a, 50 + a): (60 + a * 3, 61 + a * 3, 62 + a * 3) for a in range(4)}
+
+    with jax.set_mesh(mesh):
+        base_work = _worker_batch(
+            worker,
+            0,
+            np.array([row], np.int32),
+            np.array([s0], np.int32),
+            [[0, 0, 0, 0]],
+            np.arange(base_slot + 1, base_slot + 5, dtype=np.int32),
+            verify_buckets=[4, 8, 16],
+        )
+        cache = VerifyMetadataCache()
+        worker._standalone_verify_metadata_cache = cache
+        prepared_base, _, logits_base, packed_base = cache.prepare_packed(worker, base_work)
+        table_dev, _, _ = prepare_overlap_branch_table(worker, prev_cands, branches, 3)
+        prev_preds_dev = jax.device_put(
+            np.asarray(prev_preds, dtype=np.int32), NamedSharding(mesh, P("data"))
+        )
+
+        @jax.jit
+        def resolve_and_unpack(fwd, lgt, p_base, p_prev, tbl):
+            patched = _resolve_ssd_overlap_packed(p_base, p_prev, tbl, n=4, bs=1, width=4)
+            return _unpack_standalone_verify(fwd, lgt, patched)
+
+        actual_fwd, actual_lgt = resolve_and_unpack(
+            prepared_base.forward_batch, logits_base, packed_base, prev_preds_dev, table_dev
+        )
+        if miss:
+            np.testing.assert_array_equal(
+                np.asarray(actual_fwd.out_cache_loc)[:4], [-1, -1, -1, -1]
+            )
+        else:
+            exp_start = s0 + acc_len
+            exp_slots = np.arange(base_slot + 1 + acc_len, base_slot + 5 + acc_len, dtype=np.int32)
+            exp_tokens = [actual_rec, *branches[(acc_len, actual_rec)]]
+            exp_work = _worker_batch(
+                worker,
+                0,
+                np.array([row], np.int32),
+                np.array([exp_start], np.int32),
+                [exp_tokens],
+                exp_slots,
+                verify_buckets=[4, 8, 16],
+            )
+            exp_prepared, exp_attn, exp_lgt = VerifyMetadataCache().prepare(worker, exp_work)
+            for field in (
+                "input_ids",
+                "positions",
+                "out_cache_loc",
+                "seq_lens",
+                "req_pool_indices",
+                "extend_prefix_lens",
+                "extend_seq_lens",
+            ):
+                assert_arrays_equal(
+                    getattr(actual_fwd, field), getattr(exp_prepared.forward_batch, field)
+                )
+            assert_arrays_equal(actual_fwd.attn_backend.forward_metadata, exp_attn)
+            assert_arrays_equal(actual_lgt, exp_lgt)
+
+
+def test_overlap_verify_step_matches_sync_and_preserves_kv_on_miss():
+    import jax.numpy as jnp
+    from flax import nnx
+
+    from sgl_jax.srt.mem_cache.memory_pool import MemoryPools
+    from sgl_jax.srt.speculative.standalone_verify import (
+        predict_fused_verify,
+        predict_fused_verify_overlap,
+        prepare_overlap_branch_table,
+    )
+
+    class KvWritingTarget(nnx.Module):
+        def __call__(self, forward, pools, logits):
+            kv = pools.token_to_kv_pool.arr
+            # Write tokens into KV only at non-negative out_cache_loc slots (matching real KV).
+            locs = forward.out_cache_loc
+            loc_sharding = jax.typeof(locs).sharding
+            valid = locs >= 0
+            safe_locs = jnp.where(valid, locs % kv.shape[0], 0)
+            old_vals = kv.at[safe_locs].get(out_sharding=loc_sharding)
+            written = jnp.where(valid, forward.input_ids + forward.positions, old_vals)
+            new_kv = kv.at[safe_locs].set(written, out_sharding=jax.typeof(kv).sharding)
+            read_back = new_kv.at[safe_locs].get(out_sharding=loc_sharding)
+            values = (forward.input_ids + forward.positions + forward.seq_lens[0] + read_back) % 17
+            scores = jax.nn.one_hot(values, 17)
+            return (
+                SimpleNamespace(next_token_logits=scores),
+                {"token_to_kv_pool": new_kv},
+                None,
+                None,
+            )
+
+    class KvPool:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def replace_buffer(self, value):
+            self.arr = value
+
+        def tree_flatten(self):
+            return (self.arr,), None
+
+        @classmethod
+        def tree_unflatten(cls, aux, children):
+            return cls(children[0])
+
+    jax.tree_util.register_pytree_node(KvPool, KvPool.tree_flatten, KvPool.tree_unflatten)
+
+    def make_worker():
+        mesh = Mesh(
+            np.asarray(jax.devices()[:2]).reshape(1, 2),
+            ("data", "tensor"),
+            axis_types=(AxisType.Explicit, AxisType.Explicit),
+        )
+        backend = FlashAttention(8, 2, 8, page_size=16, mesh=mesh)
+        runner = SimpleNamespace(
+            mesh=mesh,
+            attn_backend=backend,
+            server_args=SimpleNamespace(enable_lora=False, dp_size=1),
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"])
+            ),
+        )
+        pool = SimpleNamespace(req_to_token=np.arange(32 * 128, dtype=np.int32).reshape(32, 128))
+        worker = SimpleNamespace(
+            mesh=mesh,
+            model_runner=runner,
+            get_memory_pool=lambda: (pool, SimpleNamespace(page_size=16)),
+            get_precompile_paddings=lambda: ([4, 8, 16], [1, 2, 4], [128, 256, 512]),
+        )
+        with jax.set_mesh(mesh):
+            model_def, state = nnx.split(KvWritingTarget())
+            leaves, state_def = jax.tree.flatten(state)
+            kv_pool = KvPool(jnp.zeros(64, dtype=jnp.int32))
+        runner._model_def = model_def
+        runner._model_state_def = state_def
+        runner.model_state_leaves = list(leaves)
+        runner.memory_pools = MemoryPools(token_to_kv_pool=kv_pool)
+        return worker
+
+    sync_w = make_worker()
+    ov_w = make_worker()
+    sync_cache, ov_cache = VerifyMetadataCache(), VerifyMetadataCache()
+    ov_w._standalone_verify_metadata_cache = ov_cache
+
+    row, s0 = 1, 3
+    base_slot = int(sync_w.get_memory_pool()[0].req_to_token[row, s0 - 1])
+    round0_tokens = [10, 11, 12, 13]
+    round0_slots = np.arange(base_slot, base_slot + 4, dtype=np.int32)
+
+    with jax.set_mesh(sync_w.mesh):
+        w0_s = _worker_batch(
+            sync_w,
+            0,
+            np.array([row], np.int32),
+            np.array([s0 - 1], np.int32),
+            [round0_tokens],
+            round0_slots,
+            verify_buckets=[4, 8, 16],
+        )
+        p0_s, _, l0_s, pk0_s = sync_cache.prepare_packed(sync_w, w0_s)
+        preds0_s, _ = predict_fused_verify(sync_w, p0_s, l0_s, pk0_s)
+        preds0_np = np.asarray(jax.device_get(preds0_s))[:4]
+
+        # Compute actual greedy outcome of Round 0.
+        from sgl_jax.srt.speculative.standalone_draft_state import verify_greedy
+
+        emitted0, acc0 = verify_greedy(round0_tokens[1:], preds0_np)
+        rec0 = emitted0[acc0]
+        branches_hit = {(a, rec0 if a == acc0 else 99): (5, 6, 7) for a in range(4)}
+
+        # Sync Round 1
+        w1_s = _worker_batch(
+            sync_w,
+            0,
+            np.array([row], np.int32),
+            np.array([s0 + acc0], np.int32),
+            [[rec0, 5, 6, 7]],
+            np.arange(base_slot + 1 + acc0, base_slot + 5 + acc0, dtype=np.int32),
+            verify_buckets=[4, 8, 16],
+        )
+        p1_s, _, l1_s, pk1_s = sync_cache.prepare_packed(sync_w, w1_s)
+        preds1_s, _ = predict_fused_verify(sync_w, p1_s, l1_s, pk1_s)
+
+        # Overlap Round 0 + Round 1 (HIT)
+        w0_o = _worker_batch(
+            ov_w,
+            0,
+            np.array([row], np.int32),
+            np.array([s0 - 1], np.int32),
+            [round0_tokens],
+            round0_slots,
+            verify_buckets=[4, 8, 16],
+        )
+        p0_o, _, l0_o, pk0_o = ov_cache.prepare_packed(ov_w, w0_o)
+        preds0_o, _ = predict_fused_verify(ov_w, p0_o, l0_o, pk0_o)
+
+        base1_o = ov_cache.prepare_packed_target_direct(
+            ov_w,
+            np.array([row], np.int32),
+            np.array([s0], np.int32),
+            np.array([4], np.int32),
+            [[0, 0, 0, 0]],
+            np.arange(base_slot + 1, base_slot + 5, dtype=np.int32),
+            [4, 8, 16],
+        )
+        assert base1_o is not None
+        tbl_hit, _, _ = prepare_overlap_branch_table(ov_w, round0_tokens[1:], branches_hit, 3)
+        preds1_o, misses1 = predict_fused_verify_overlap(
+            ov_w, base1_o[0], base1_o[2], base1_o[3], preds0_o, tbl_hit, width=4
+        )
+        assert misses1 == 1
+        np.testing.assert_array_equal(np.asarray(preds1_o), np.asarray(preds1_s))
+        np.testing.assert_array_equal(
+            np.asarray(ov_w.model_runner.memory_pools.token_to_kv_pool.arr),
+            np.asarray(sync_w.model_runner.memory_pools.token_to_kv_pool.arr),
+        )
+
+        # Overlap Branch MISS must leave KV 100% untouched and skip recompilation!
+        kv_before_miss = np.asarray(ov_w.model_runner.memory_pools.token_to_kv_pool.arr).copy()
+        branches_miss = {(a, (rec0 + 1) % 17): (1, 2, 3) for a in range(4)}
+        tbl_miss, _, _ = prepare_overlap_branch_table(ov_w, round0_tokens[1:], branches_miss, 3)
+        _, misses2 = predict_fused_verify_overlap(
+            ov_w, base1_o[0], base1_o[2], base1_o[3], preds0_o, tbl_miss, width=4
+        )
+        assert misses2 == 0
+        np.testing.assert_array_equal(
+            np.asarray(ov_w.model_runner.memory_pools.token_to_kv_pool.arr), kv_before_miss
+        )
+
+
+def test_standalone_worker_overlap_hit_miss_and_page_boundary():
+    import jax.numpy as jnp
+    from flax import nnx
+
+    from sgl_jax.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
+    from sgl_jax.srt.mem_cache.memory_pool import MemoryPools
+    from sgl_jax.srt.speculative import standalone_worker as sw
+    from sgl_jax.srt.speculative.standalone_protocol import BranchCandidateMessage
+
+    class KvTarget(nnx.Module):
+        def __call__(self, forward, pools, logits):
+            kv = pools.token_to_kv_pool.arr
+            locs = forward.out_cache_loc
+            loc_sharding = jax.typeof(locs).sharding
+            valid = locs >= 0
+            safe_locs = jnp.where(valid, locs % kv.shape[0], 0)
+            old_vals = kv.at[safe_locs].get(out_sharding=loc_sharding)
+            written = jnp.where(valid, forward.input_ids + forward.positions, old_vals)
+            new_kv = kv.at[safe_locs].set(written, out_sharding=jax.typeof(kv).sharding)
+            # Predict deterministic next token = (input_id + 1) % 17.
+            values = (forward.input_ids + 1) % 17
+            scores = jax.nn.one_hot(values, 17)
+            return (
+                SimpleNamespace(next_token_logits=scores),
+                {"token_to_kv_pool": new_kv},
+                None,
+                None,
+            )
+
+    class KvPool:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def replace_buffer(self, value):
+            self.arr = value
+
+        def tree_flatten(self):
+            return (self.arr,), None
+
+        @classmethod
+        def tree_unflatten(cls, aux, children):
+            return cls(children[0])
+
+    jax.tree_util.register_pytree_node(KvPool, KvPool.tree_flatten, KvPool.tree_unflatten)
+
+    mesh = Mesh(
+        np.asarray(jax.devices()[:2]).reshape(1, 2),
+        ("data", "tensor"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),
+    )
+    page_size = 16
+    backend = FlashAttention(8, 2, 8, page_size=page_size, mesh=mesh)
+    with jax.set_mesh(mesh):
+        model_def, state = nnx.split(KvTarget())
+        leaves, state_def = jax.tree.flatten(state)
+        kv_pool = KvPool(jnp.zeros(64, dtype=jnp.int32))
+    runner = SimpleNamespace(
+        mesh=mesh,
+        attn_backend=backend,
+        server_args=SimpleNamespace(enable_lora=False, dp_size=1),
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"])),
+        _model_def=model_def,
+        _model_state_def=state_def,
+        model_state_leaves=list(leaves),
+        memory_pools=MemoryPools(token_to_kv_pool=kv_pool),
+    )
+    alloc = PagedTokenToKVPoolAllocator(size=128, page_size=page_size, kvcache=None)
+
+    class WritePool:
+        def __init__(self):
+            self.req_to_token = np.zeros((4, 128), dtype=np.int32)
+
+        def write(self, indices, values):
+            self.req_to_token[indices] = values
+
+    pool = WritePool()
+    init_slot = alloc.alloc_extend([0], [1], [-1], 1)
+    pool.write((0, slice(0, 1)), init_slot)
+    target = SimpleNamespace(
+        mesh=mesh,
+        model_runner=runner,
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["Qwen3ForCausalLM"]), vocab_size=17
+        ),
+        max_req_len=128,
+        get_memory_pool=lambda: (pool, alloc),
+        get_precompile_paddings=lambda: ([4, 8, 16], [1, 2, 4], [128, 256, 512]),
+    )
+
+    class StubTransport:
+        def send(self, msg):
+            pass
+
+        def receive(self, timeout=None):
+            return sw.ReadyMessage("ssd", 1)
+
+        def is_alive(self):
+            return True
+
+        def close(self):
+            pass
+
+    args = SimpleNamespace(
+        speculative_standalone_mode="ssd",
+        speculative_num_draft_tokens=4,
+        speculative_ssd_wait_ms=0.0,
+    )
+    worker = sw.StandaloneWorker(
+        args, target, SimpleNamespace(get_vocab=lambda: {}), transport=StubTransport()
+    )
+    try:
+        key = sw.RequestKey("c", "r1", 1)
+        req = SimpleNamespace(
+            rid="r1",
+            req_pool_idx=0,
+            origin_input_ids=[1],
+            output_ids=[],
+            seqlen=1,
+            to_finish=None,
+            grammar=None,
+            return_logprob=False,
+            return_output_logprob_only=False,
+            return_hidden_states=False,
+            return_routed_experts=False,
+            finished=lambda: False,
+            sampling_params=SimpleNamespace(
+                top_k=1,
+                min_new_tokens=0,
+                frequency_penalty=0,
+                presence_penalty=0,
+                repetition_penalty=1,
+                logit_bias=None,
+                max_new_tokens=64,
+            ),
+        )
+        # Round 0: anchor=1, cands=(2,3,4) -> predicts [2,3,4,5], acc=3, rec=5.
+        st = sw._TargetRequest(key, [1], round_id=0, candidates=(2, 3, 4))
+        # Pre-populate Round 0's matching branch for Round 1 (outcome=(2,3,4,5) -> cands=(6,7,8)).
+        st.receive_branch(BranchCandidateMessage(key, 0, (2, 3, 4, 5), (6, 7, 8)))
+        worker.requests["r1"] = st
+
+        def make_batch(anchor, seq_len):
+            info = SimpleNamespace(
+                reqs=[req],
+                req_pool_indices=np.array([0], dtype=np.int32),
+                seq_lens=np.array([seq_len], dtype=np.int32),
+                seq_lens_sum=seq_len,
+                input_ids=np.array([anchor], dtype=np.int32),
+            )
+            return SimpleNamespace(reqs_info=[info])
+
+        # Warm packed template on Round 0 (synchronous) -> no overlap yet because template was cold.
+        b0 = make_batch(1, 1)
+        _, out0, acc0, w0, _ = worker.verify(b0)
+        assert out0 == [[2, 3, 4, 5]] and acc0 == [3]
+        req.output_ids.extend(out0[0])
+        worker.finish_verify(b0, 0, 4, 3, int(w0[0]), out0[0])
+        worker.commit(req, 0)
+
+        # Advance anchor slot for Round 1 (seq_len=5, anchor=5, cands=(6,7,8)).
+        s1 = int(b0.reqs_info[0].seq_lens[0]) + 1
+        pool.write(
+            (0, slice(s1 - 1, s1)), np.array([int(pool.req_to_token[0, s1 - 2]) + 1], np.int32)
+        )
+        req.seqlen = s1
+        # Pre-populate Round 1's matching branch for Round 2 (outcome=(6,7,8,9) -> cands=(10,11,12)).
+        st.receive_branch(BranchCandidateMessage(key, 1, (6, 7, 8, 9), (10, 11, 12)))
+        b1 = make_batch(5, s1)
+        _, out1, acc1, w1, _ = worker.verify(b1)
+        assert out1 == [[6, 7, 8, 9]] and acc1 == [3]
+        assert worker.stats["ssd_overlap_launches"] == 1
+        req.output_ids.extend(out1[0])
+        worker.finish_verify(b1, 0, 4, 3, int(w1[0]), out1[0])
+        worker.commit(req, 4)
+
+        # Round 2: HIT! (s2=9, anchor=9, cands=(10,11,12), intra-page for page_size=16 -> 9+6=15 < 16).
+        s2 = int(b1.reqs_info[0].seq_lens[0]) + 1
+        pool.write(
+            (0, slice(s2 - 1, s2)), np.array([int(pool.req_to_token[0, s2 - 2]) + 1], np.int32)
+        )
+        req.seqlen = s2
+        # Give a WRONG recovery branch for Round 3 to force a clean overlap MISS next!
+        st.receive_branch(BranchCandidateMessage(key, 2, (10, 11, 12, 0), (1, 2, 3)))
+        b2 = make_batch(9, s2)
+        _, out2, acc2, w2, _ = worker.verify(b2)
+        assert out2 == [[10, 11, 12, 13]] and acc2 == [3]
+        assert worker.stats["ssd_overlap_hits"] == 1
+        assert worker.stats["ssd_overlap_launches"] == 2
+        req.output_ids.extend(out2[0])
+        worker.finish_verify(b2, 0, 4, 3, int(w2[0]), out2[0])
+        worker.commit(req, 8)
+
+        # Round 3: MISS (actual recovery=13 != expected=0) -> drains & replays synchronously!
+        # Also s3=13, 13+6=19 crosses page_size=16, so Round 3 must NOT launch Overlap-1.
+        s3 = int(b2.reqs_info[0].seq_lens[0]) + 1
+        pool.write(
+            (0, slice(s3 - 1, s3)), np.array([int(pool.req_to_token[0, s3 - 2]) + 1], np.int32)
+        )
+        req.seqlen = s3
+        st.candidates = (14, 15, 16)
+        b3 = make_batch(13, s3)
+        _, out3, acc3, w3, _ = worker.verify(b3)
+        assert out3 == [[14, 15, 16, 0]] and acc3 == [3]
+        assert worker.stats["ssd_overlap_misses"] == 1
+        assert worker.stats["ssd_overlap_launches"] == 2
+    finally:
+        worker.close()
