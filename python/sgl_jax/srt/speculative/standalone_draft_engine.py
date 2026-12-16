@@ -1546,21 +1546,12 @@ class _DraftEngine:
                             bucket = 1 << (len(copies) - 1).bit_length()
                             pairs = np.asarray(copies, dtype=np.int32)
                             pairs = pairs[np.argsort(pairs[:, 1], kind="stable")]
-                            if (
-                                len(pairs) == bucket
-                                and np.all(pairs[:, 0] == pairs[0, 0])
-                                and (bucket == 1 or np.all(np.diff(pairs[:, 1]) > 0))
-                            ):
-                                pairs_host = np.empty(1 + bucket, dtype=np.int32)
-                                pairs_host[0] = pairs[0, 0]
-                                pairs_host[1:] = pairs[:, 1]
-                            else:
-                                padded = np.pad(
-                                    pairs,
-                                    ((0, bucket - len(pairs)), (0, 0)),
-                                    constant_values=0,
-                                )
-                                pairs_host = np.ascontiguousarray(padded.T)
+                            padded = np.pad(
+                                pairs,
+                                ((0, bucket - len(pairs)), (0, 0)),
+                                constant_values=0,
+                            )
+                            pairs_host = np.ascontiguousarray(padded.T)
                             sharding = getattr(self.draft, "_ssd_page_copy_sharding", None)
                             if sharding is None:
                                 sharding = self.draft._ssd_page_copy_sharding = NamedSharding(
