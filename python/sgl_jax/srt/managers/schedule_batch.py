@@ -33,6 +33,7 @@ from sgl_jax.global_config import global_config
 from sgl_jax.srt.configs.model_config import ModelConfig
 from sgl_jax.srt.mem_cache.allocator import (
     BaseTokenToKVPoolAllocator,
+    PagedTokenToKVPoolAllocator,
     SWATokenToKVPoolAllocator,
 )
 from sgl_jax.srt.mem_cache.base_prefix_cache import (
@@ -1808,17 +1809,23 @@ class ScheduleBatch:
                     )
 
             # Allocate memory for this DP rank
-            if self.token_to_kv_pool_allocator.page_size == 1:
+            page_size = self.token_to_kv_pool_allocator.page_size
+            if page_size == 1:
                 info.out_cache_loc = alloc_token_slots(self.tree_cache, bs, dp_rank=dp_rank)
             else:
                 last_loc = self.req_to_token_pool.req_to_token[
                     info.req_pool_indices, info.seq_lens - 2
                 ]
-                info.out_cache_loc = self.alloc_paged_token_slots_decode(
-                    info.seq_lens.tolist(),
-                    last_loc.tolist(),
-                    dp_rank=dp_rank,
-                )
+                if type(self.token_to_kv_pool_allocator) is PagedTokenToKVPoolAllocator and np.all(
+                    (info.seq_lens - 1) % page_size != 0
+                ):
+                    info.out_cache_loc = last_loc + 1
+                else:
+                    info.out_cache_loc = self.alloc_paged_token_slots_decode(
+                        info.seq_lens.tolist(),
+                        last_loc.tolist(),
+                        dp_rank=dp_rank,
+                    )
 
             # Write to pool
             self.req_to_token_pool.write(

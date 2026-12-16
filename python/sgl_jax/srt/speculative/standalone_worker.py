@@ -542,9 +542,20 @@ class StandaloneWorker:
                 if not any(candidates):
                     self.stats["target_only_steps"] += 1
                     return None
-            if plans:
+
+        plan_sent = False
+
+        def _send_plans():
+            nonlocal plan_sent
+            if plans and not plan_sent:
+                plan_sent = True
                 timing.event("target.plan_send", rows=timing_rows)
                 self.transport.send(PlanBatchRequest(tuple(plans)))
+
+        def _post_submit():
+            _send_plans()
+            if on_submitted is not None:
+                on_submitted()
 
         with (
             jax.profiler.TraceAnnotation("standalone/ssd/target/prepare_verify"),
@@ -610,8 +621,7 @@ class StandaloneWorker:
                     ids, misses = predict_fused_verify(
                         self.target, prepared, logits_metadata, packed_inputs
                     )
-                if on_submitted is not None:
-                    on_submitted()
+                _post_submit()
                 with (
                     jax.profiler.TraceAnnotation("standalone/host/collect_predictions"),
                     timing.span("model.collect", batch_id=bid),
@@ -620,13 +630,14 @@ class StandaloneWorker:
             elif on_submitted is not None and _predict is _DEFAULT_PREDICT:
                 with timing.span("model.submit", batch_id=bid):
                     ids, misses = _predict_async(self.target, work, cache_metadata=True)
-                on_submitted()
+                _post_submit()
                 with (
                     jax.profiler.TraceAnnotation("standalone/host/collect_predictions"),
                     timing.span("model.collect", batch_id=bid),
                 ):
                     predictions = np.asarray(jax.device_get(ids))
             else:
+                _send_plans()
                 predictions, misses = _predict(self.target, work, cache_metadata=True)
             self.stats["target_compile_misses"] += misses
 

@@ -8,17 +8,20 @@ from functools import partial
 
 import jax
 import numpy as np
+from jax._src.lib import xla_client as _xc
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from sgl_jax.srt.layers.attention.flashattention_backend import FlashAttention
 from sgl_jax.srt.layers.attention.native_backend import NativeAttention
+from sgl_jax.srt.model_executor.forward_batch_info import ForwardMode
 from sgl_jax.srt.speculative import standalone_timing as timing
 from sgl_jax.srt.speculative.draft_extend_fused import (
     _make_forward_batch,
     _prepare_device_array,
     _prepare_logits_metadata,
 )
+from sgl_jax.srt.utils.common_utils import pad_to_bucket
 
 
 class _AotStep:
@@ -59,6 +62,8 @@ class VerifyMetadataCache:
         self.templates = {}
         self.stats = Counter()
         self._data_shardings = {}
+        self._arange_cache = {}
+        self._fast_put_meta = {}
 
     def _data_sharding(self, mesh):
         sharding = self._data_shardings.get(mesh)
@@ -86,10 +91,35 @@ class VerifyMetadataCache:
                 return device
         snapshot = host if owned else np.array(host, copy=True, order="C")
         snapshot.flags.writeable = False
-        # This path is limited to one host owning the entire mesh. Let PJRT
-        # distribute the single immutable Host buffer, instead of building an
-        # identical callback buffer separately for each local TP device.
-        device = jax.device_put(snapshot, sharding)
+        fast = self._fast_put_meta.get(name)
+        if (
+            fast is not None
+            and fast[0] == snapshot.shape
+            and fast[1] == snapshot.dtype
+            and fast[2] == sharding
+        ):
+            _, _, _, aval, devs, n_devs = fast
+            device = _xc.batched_device_put(aval, sharding, [snapshot] * n_devs, devs)
+        else:
+            # This path is limited to one host owning the entire mesh. Let PJRT
+            # distribute the single immutable Host buffer, instead of building an
+            # identical callback buffer separately for each local TP device.
+            device = jax.device_put(snapshot, sharding)
+            if (
+                isinstance(sharding, NamedSharding)
+                and len(sharding.mesh.local_devices) == sharding.mesh.size
+                and sharding.mesh.shape.get("data", 1) == 1
+                and sharding.spec in (P("data"), P())
+            ):
+                devs = list(sharding.mesh.local_devices)
+                self._fast_put_meta[name] = (
+                    snapshot.shape,
+                    snapshot.dtype,
+                    sharding,
+                    device.aval,
+                    devs,
+                    len(devs),
+                )
         self.arrays[name] = (snapshot, sharding, device)
         self.stats["uploaded_arrays"] += 1
         self.stats["uploaded_bytes"] += snapshot.nbytes
@@ -197,9 +227,6 @@ class VerifyMetadataCache:
         use of a shape so the caller populates the template through the regular
         batch builder.
         """
-        from sgl_jax.srt.model_executor.forward_batch_info import ForwardMode
-        from sgl_jax.srt.utils.common_utils import pad_to_bucket
-
         pool, allocator = worker.get_memory_pool()
         token_buckets, bs_buckets, cache_buckets = worker.get_precompile_paddings()
         decode = bool(np.all(widths == 1))
@@ -246,7 +273,10 @@ class VerifyMetadataCache:
             buf[offset : offset + num_rows] = widths
         offset += bs
         if not decode:
-            buf[offset : offset + n] = np.arange(n, dtype=np.int32)
+            ar = self._arange_cache.get(n)
+            if ar is None:
+                ar = self._arange_cache[n] = np.arange(n, dtype=np.int32)
+            buf[offset : offset + n] = ar
             offset += n
         req_to_token = pool.req_to_token
         for row, end in zip(rows, ends, strict=True):
@@ -315,12 +345,20 @@ def predict_fused_verify(worker, batch, logits_metadata, packed_inputs=None):
         )
     step = worker._ssd_target_step
     with jax.set_mesh(worker.mesh), timing.span("target.jit_dispatch"):
-        predictions, updates = step.dispatcher(
-            batch.forward_batch,
-            runner.memory_pools,
-            logits_metadata,
-            packed_inputs,
-        )
+        if packed_inputs is not None and hasattr(step.dispatcher, "call_packed_target"):
+            predictions, updates = step.dispatcher.call_packed_target(
+                batch.forward_batch,
+                runner.memory_pools,
+                logits_metadata,
+                packed_inputs,
+            )
+        else:
+            predictions, updates = step.dispatcher(
+                batch.forward_batch,
+                runner.memory_pools,
+                logits_metadata,
+                packed_inputs,
+            )
     misses = step.dispatcher.last_call_missed
     with timing.span("target.install_kv"):
         runner.memory_pools.replace_all(updates)

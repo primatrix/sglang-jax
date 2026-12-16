@@ -134,6 +134,7 @@ class AotDispatcher:
         self._compiler_options_fn = compiler_options_fn
         self._enabled = True if always_enable else None  # decided on first call if None
         self.last_call_missed = 0
+        self._packed_target_fast = None
 
     def _cache_size(self) -> int:
         if self._enabled:
@@ -142,6 +143,7 @@ class AotDispatcher:
 
     def invalidate(self) -> None:
         self._cache.clear()
+        self._packed_target_fast = None
 
     def ensure_stable_args(self, stable_call_args: tuple, stable_flat_args: tuple) -> None:
         """Rebind the stable containers if the caller replaced them.
@@ -162,6 +164,7 @@ class AotDispatcher:
         self._stable_flat_args = stable_flat_args
         self._stable_ids = tuple(id(a) for a in stable_flat_args)
         self._cache.clear()
+        self._packed_target_fast = None
 
     def __call__(self, *dyn_args):
         self.last_call_missed = 0
@@ -173,6 +176,7 @@ class AotDispatcher:
             logger.info("[aot-dispatch:%s] stable args replaced; recompiling", self._name)
             self._stable_ids = tuple(id(a) for a in self._stable_flat_args)
             self._cache.clear()
+            self._packed_target_fast = None
 
         dyn_leaves, dyn_tree = jax.tree_util.tree_flatten(dyn_args)
         # Batch mode and other pytree metadata can change the program even
@@ -205,22 +209,34 @@ class AotDispatcher:
             dyn_shardings,
             dyn_layouts,
             dyn_copy,
+            accepted_shardings,
+            accepted_formats,
         ) = entry
         n_dyn = len(dyn_kept)
         direct = True
         for j in range(n_dyn):
             a = dyn_leaves[dyn_kept[j]]
-            exp_s = dyn_shardings[j]
-            exp_l = dyn_layouts[j]
-            if (
-                isinstance(a, _xc.ArrayImpl)
-                and (a.sharding is exp_s or a.sharding == exp_s)
-                and (exp_l is None or a.format.layout == exp_l)
-            ):
-                call_bufs[n_static + j] = a
-            else:
+            if not isinstance(a, _xc.ArrayImpl):
                 direct = False
                 break
+            a_sharding = a.sharding
+            if a_sharding is not accepted_shardings[j]:
+                exp_s = dyn_shardings[j]
+                if a_sharding == exp_s:
+                    accepted_shardings[j] = a_sharding
+                else:
+                    direct = False
+                    break
+            exp_l = dyn_layouts[j]
+            if exp_l is not None:
+                a_format = a.format
+                if a_format is not accepted_formats[j]:
+                    if a_format.layout == exp_l:
+                        accepted_formats[j] = a_format
+                    else:
+                        direct = False
+                        break
+            call_bufs[n_static + j] = a
         if not direct:
             dyn_bufs = pxla.shard_args(
                 dyn_shardings, dyn_layouts, dyn_copy, [dyn_leaves[i] for i in dyn_kept]
@@ -232,6 +248,170 @@ class AotDispatcher:
             call_bufs[n_static:] = [None] * n_dyn
         out_flat = results.consume_with_handlers(out_handlers)
         return jax.tree_util.tree_unflatten(out_tree, out_flat)
+
+    def call_packed_target(self, forward_batch, memory_pools, logits_metadata, packed_inputs):
+        """Zero-flatten fast path for steady-state packed SSD Target verify."""
+        fast = self._packed_target_fast
+        if fast is not None:
+            (
+                exp_fwd_id,
+                exp_logits_id,
+                exp_pools_id,
+                exp_packed_shape,
+                exp_packed_dtype,
+                exp_packed_weak,
+                exp_packed_sharding,
+                exp_packed_layout,
+                kv_pool,
+                kv_len,
+                last_kv_first,
+                last_kv_last,
+                kv_start,
+                kv_end,
+                packed_pos,
+                xla_exec,
+                out_handlers,
+                call_bufs,
+                template_bufs,
+                template_positions,
+            ) = fast
+            kv_list = kv_pool.kv_buffer
+            if (
+                id(forward_batch) == exp_fwd_id
+                and id(logits_metadata) == exp_logits_id
+                and id(memory_pools) == exp_pools_id
+                and isinstance(packed_inputs, _xc.ArrayImpl)
+                and packed_inputs.shape == exp_packed_shape
+                and packed_inputs.dtype == exp_packed_dtype
+                and packed_inputs.weak_type == exp_packed_weak
+                and packed_inputs.sharding is exp_packed_sharding
+                and (exp_packed_layout is None or packed_inputs.format.layout == exp_packed_layout)
+                and isinstance(kv_list, list)
+                and len(kv_list) == kv_len
+                and kv_list[0] is last_kv_first
+                and kv_list[-1] is last_kv_last
+            ):
+                self.last_call_missed = 0
+                for pos, buf in zip(template_positions, template_bufs):
+                    call_bufs[pos] = buf
+                call_bufs[kv_start:kv_end] = kv_list
+                call_bufs[packed_pos] = packed_inputs
+                try:
+                    results = xla_exec.execute_sharded(call_bufs)
+                finally:
+                    call_bufs[kv_start:kv_end] = [None] * kv_len
+                    call_bufs[packed_pos] = None
+                out_flat = results.consume_with_handlers(out_handlers)
+                new_kv = out_flat[1:]
+                # Update fast-state KV sentinels for the next step.
+                fast[10] = new_kv[0]
+                fast[11] = new_kv[-1]
+                return out_flat[0], new_kv
+
+        predictions, updates = self(forward_batch, memory_pools, logits_metadata, packed_inputs)
+        self._try_capture_packed_target_fast(
+            forward_batch, memory_pools, logits_metadata, packed_inputs, updates
+        )
+        return predictions, updates
+
+    def _try_capture_packed_target_fast(
+        self, forward_batch, memory_pools, logits_metadata, packed_inputs, updates
+    ) -> None:
+        if not self._enabled or not isinstance(packed_inputs, _xc.ArrayImpl):
+            return
+        pools = getattr(memory_pools, "_pools", None)
+        if not isinstance(pools, dict) or len(pools) != 1 or "token_to_kv_pool" not in pools:
+            return
+        kv_pool = pools["token_to_kv_pool"]
+        kv_list = getattr(kv_pool, "kv_buffer", None)
+        if not isinstance(kv_list, list) or not kv_list:
+            return
+        if not isinstance(updates, dict) or set(updates.keys()) != {"token_to_kv_pool"}:
+            return
+        new_kv = updates["token_to_kv_pool"]
+        if not isinstance(new_kv, list) or len(new_kv) != len(kv_list):
+            return
+        dyn_args = (forward_batch, memory_pools, logits_metadata, packed_inputs)
+        dyn_leaves, dyn_tree = jax.tree_util.tree_flatten(dyn_args)
+        key = (
+            dyn_tree,
+            tuple(
+                (
+                    (a.shape, a.dtype, a.weak_type)
+                    if isinstance(a, jax.Array)
+                    else ((aval := jax.typeof(a)).shape, aval.dtype, aval.weak_type)
+                )
+                for a in dyn_leaves
+            ),
+        )
+        entry = self._cache.get(key)
+        if entry is None or entry is _FALLBACK:
+            return
+        (
+            xla_exec,
+            out_handlers,
+            _out_tree,
+            call_bufs,
+            n_static,
+            dyn_kept,
+            dyn_shardings,
+            dyn_layouts,
+            _dyn_copy,
+            _accepted_shardings,
+            _accepted_formats,
+        ) = entry
+        if len(out_handlers) != 1 + len(kv_list):
+            return
+        kv_ids = {id(b): idx for idx, b in enumerate(kv_list)}
+        kv_positions = []
+        packed_pos = None
+        packed_j = None
+        template_bufs = []
+        template_positions = []
+        for j, leaf_idx in enumerate(dyn_kept):
+            leaf = dyn_leaves[leaf_idx]
+            pos = n_static + j
+            if leaf is packed_inputs:
+                packed_pos = pos
+                packed_j = j
+            elif id(leaf) in kv_ids:
+                kv_positions.append((kv_ids[id(leaf)], pos))
+            else:
+                if not isinstance(leaf, _xc.ArrayImpl):
+                    return
+                template_positions.append(pos)
+                template_bufs.append(leaf)
+        if packed_pos is None or packed_j is None or len(kv_positions) != len(kv_list):
+            return
+        # Require KV buffers to appear in contiguous layer order.
+        kv_positions.sort(key=lambda pair: pair[0])
+        kv_start = kv_positions[0][1]
+        if any(pos != kv_start + idx for idx, pos in kv_positions):
+            return
+        if packed_inputs.sharding != dyn_shardings[packed_j]:
+            return
+        self._packed_target_fast = [
+            id(forward_batch),
+            id(logits_metadata),
+            id(memory_pools),
+            packed_inputs.shape,
+            packed_inputs.dtype,
+            packed_inputs.weak_type,
+            packed_inputs.sharding,
+            dyn_layouts[packed_j],
+            kv_pool,
+            len(kv_list),
+            new_kv[0],
+            new_kv[-1],
+            kv_start,
+            kv_start + len(kv_list),
+            packed_pos,
+            xla_exec,
+            out_handlers,
+            call_bufs,
+            tuple(template_bufs),
+            tuple(template_positions),
+        ]
 
     def _compile_and_first_call(self, key, dyn_args):
 
@@ -294,6 +474,8 @@ class AotDispatcher:
         )
         dyn_kept_rel = tuple(i - n_stable for i in dyn_kept)
         call_bufs = static_bufs + [None] * len(dyn_kept_rel)
+        dyn_shardings_t = tuple(shardings[n_static:])
+        dyn_layouts_t = tuple(layouts[n_static:])
         self._cache[key] = (
             unsafe.xla_executable,
             unsafe.out_handler.handlers,
@@ -301,9 +483,11 @@ class AotDispatcher:
             call_bufs,
             n_static,
             dyn_kept_rel,
-            tuple(shardings[n_static:]),
-            tuple(layouts[n_static:]),
+            dyn_shardings_t,
+            dyn_layouts_t,
             [_xc.ArrayCopySemantics.REUSE_INPUT] * len(dyn_kept_rel),
+            list(dyn_shardings_t),
+            [None] * len(dyn_kept_rel),
         )
         logger.info(
             "[aot-dispatch:%s] compiled shape key (%d stable + %d dyn kept args)",

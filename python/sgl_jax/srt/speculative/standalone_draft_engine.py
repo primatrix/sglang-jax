@@ -467,6 +467,8 @@ def _build_copy_draft_pages_fn(
 
 def _copy_draft_pages_aot(worker, buffers, pairs_host):
     """Dispatch private-tail copies through AotDispatcher with a single H2D transfer."""
+    from jax._src.lib import xla_client as _xc
+
     from sgl_jax.srt.model_executor.aot_dispatch import AotDispatcher
 
     sources = pairs_host[0]
@@ -498,7 +500,15 @@ def _copy_draft_pages_aot(worker, buffers, pairs_host):
     sharding = getattr(worker, "_ssd_page_copy_sharding", None)
     if sharding is None:
         sharding = worker._ssd_page_copy_sharding = NamedSharding(worker.mesh, P())
-    pairs_dev = jax.device_put(pairs_host, sharding)
+    fast_meta = getattr(worker, "_ssd_page_copy_put_meta", None)
+    if fast_meta is not None and fast_meta[0] == pairs_host.shape:
+        _, aval, devs, n_devs = fast_meta
+        pairs_dev = _xc.batched_device_put(aval, sharding, [pairs_host] * n_devs, devs)
+    else:
+        pairs_dev = jax.device_put(pairs_host, sharding)
+        if len(worker.mesh.local_devices) == worker.mesh.size:
+            devs = list(worker.mesh.local_devices)
+            worker._ssd_page_copy_put_meta = (pairs_host.shape, pairs_dev.aval, devs, len(devs))
     with jax.set_mesh(worker.mesh):
         out = dispatcher(buffers, pairs_dev)
     return out, dispatcher.last_call_missed
