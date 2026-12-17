@@ -1591,11 +1591,20 @@ def test_compact_device_tokens_preserves_sharding_padding_and_warmed_shapes(monk
     # 1,4,16 source/destination combinations, including same-bucket shrinkage.
     assert module._precompile_draft_compaction(worker.draft) == 6
     sharding = NamedSharding(worker.draft.mesh, P("data", None))
-    ranked = jax.device_put(np.arange(32, dtype=np.int32).reshape(16, 2), sharding)
+    topk = module._DRAFT_TOPK
+    ranked = jax.device_put(np.arange(16 * topk, dtype=np.int32).reshape(16, topk), sharding)
     with _count_pjit_cpp_cache_miss() as misses:
         result = module._gather_draft_ranked(ranked, np.array([12, 3, -1, -1], np.int32))
     assert misses() == 0
-    np.testing.assert_array_equal(result, [[24, 25], [6, 7], [0, 0], [0, 0]])
+    np.testing.assert_array_equal(
+        result,
+        [
+            list(range(12 * topk, 13 * topk)),
+            list(range(3 * topk, 4 * topk)),
+            [0] * topk,
+            [0] * topk,
+        ],
+    )
     assert result.sharding == sharding
     batch = module._worker_batch(
         worker.draft,
@@ -1610,7 +1619,9 @@ def test_compact_device_tokens_preserves_sharding_padding_and_warmed_shapes(monk
     prediction, model_misses = module._predict_step_async(worker.draft, batch, result)
     assert model_misses == 0
     assert worker.draft._ssd_step._cache_size() == 1
-    np.testing.assert_array_equal(np.asarray(prediction)[:2, 0], [25, 7])
+    np.testing.assert_array_equal(
+        np.asarray(prediction)[:2, 0], [(12 * topk + 1) % 32, (3 * topk + 1) % 32]
+    )
 
 
 def test_plan_batch_preserves_round_validation():
@@ -2122,3 +2133,70 @@ def test_verify_counts_active_candidate_readiness(monkeypatch):
     # All four requests had their full neural window ready before verification.
     assert worker.stats["ssd_active_ready_before_verify"] == 4
     assert "ssd_active_not_ready_before_verify" not in worker.stats
+
+
+def test_saguaro_geometric_fanout_and_top4_recovery_commit():
+    worker = bare_worker()
+    worker.draft_tokens = 3
+    worker.draft_batch_limit = 16
+    assert worker._saguaro_fanout_budget() == {0: 3, 1: 2, 2: 2, 3: 1}
+    worker.draft_batch_limit = 4
+    assert worker._saguaro_fanout_budget() is None
+    worker.draft_batch_limit = 16
+    worker.requests["r2"] = DraftRequest(DraftNode(DraftStream([2], 3)))
+    assert worker._saguaro_fanout_budget() == {0: 1, 3: 1}
+    worker.requests["r3"] = DraftRequest(DraftNode(DraftStream([3], 3)))
+    assert worker._saguaro_fanout_budget() == {3: 1}
+
+    req = DraftRequest(DraftNode(DraftStream([1, 2, 3], 3)))
+    req.active.predictions[3] = (11, 21, 31, 41)
+    req.active.stream.candidates.append(11)
+    req.active.predictions[4] = (12, 22, 32, 42)
+    req.active.stream.candidates.append(12)
+    req.active.predictions[5] = (13, 23, 33, 43)
+    req.active.stream.candidates.append(13)
+    req.active.predictions[6] = (14, 24, 34, 44)
+    req.plan([11, 12, 13])
+
+    worker.requests = {"r": req}
+    fanout = worker._saguaro_fanout_budget()
+    created = req.prepare_branches(3, fanout_by_accept=fanout)
+    assert created == 8
+    assert sorted(req.branches.keys()) == [
+        (0, 21),
+        (0, 31),
+        (0, 41),
+        (1, 22),
+        (1, 32),
+        (2, 23),
+        (2, 33),
+        (3, 14),
+    ]
+    # Top-4 recovery branch (0, 41) promotes cleanly on reject at position 0.
+    req.branches[(0, 41)].stream.candidates.append(91)
+    req.pending_outcome = (0, 41)
+    status = req.commit([41])
+    assert status == "branch_ready_hits"
+    assert req.active.stream.committed == [1, 2, 3, 41]
+    assert list(req.active.stream.candidates) == [91]
+
+
+def test_saguaro_bs_ge2_non_blocking_partial_fallback(monkeypatch):
+    worker, batch = small_ssd_batch(2, "ready")
+    # Make request 1 unready while request 0 already has its full neural window ready.
+    worker.requests["1"].candidates = ()
+
+    wait_called = False
+
+    def fail_if_waited(*_args, **_kwargs):
+        nonlocal wait_called
+        wait_called = True
+
+    monkeypatch.setattr(worker, "_wait_for_ssd_neural", fail_if_waited)
+    monkeypatch.setattr(
+        standalone_module, "_predict", lambda _target, work, **_kwargs: (work.input_ids + 1, 0)
+    )
+    result = worker.verify(batch)
+    assert result is not None
+    assert wait_called is False
+    assert worker.stats["ssd_saguaro_fallbacks"] == 1

@@ -88,13 +88,21 @@ class DraftRequest:
             return True
         return self.active.stream.ahead >= len(self.window)
 
-    def prepare_branches(self, capacity: int, *, defer_execution: bool = False) -> int:
-        """Use top-2 for corrections and top-1 for the all-accepted bonus."""
+    def prepare_branches(
+        self,
+        capacity: int,
+        *,
+        defer_execution: bool = False,
+        fanout_by_accept: dict[int, int] | None = None,
+    ) -> int:
+        """Populate recovery/bonus branches using optional Saguaro geometric fan-out."""
         if self.window is None or self.active.failed:
             return 0
         created = 0
         prefix = self.active.stream.committed
-        existing = {accepted: node for (accepted, _), node in self.branches.items()}
+        existing_by_accept: dict[int, list[DraftNode]] = {}
+        for (accepted, _), node in self.branches.items():
+            existing_by_accept.setdefault(accepted, []).append(node)
         own_candidates = tuple(self.active.stream.candidates)
         for accepted in range(len(self.window) + 1):
             if own_candidates[:accepted] != self.window[:accepted]:
@@ -104,22 +112,28 @@ class DraftRequest:
                 and accepted not in self.branch_accept_lengths
             ):
                 continue
-            if accepted in existing:
-                if not defer_execution:
-                    existing[accepted].prefetched = False
+            quota = 1 if fanout_by_accept is None else fanout_by_accept.get(accepted, 0)
+            if quota <= 0:
+                continue
+            existing_nodes = existing_by_accept.get(accepted, [])
+            if not defer_execution:
+                for node in existing_nodes:
+                    node.prefetched = False
+            if len(existing_nodes) >= quota:
                 continue
             ranked = self.active.predictions.get(len(prefix) + accepted, ())
             excluded = self.window[accepted] if accepted < len(self.window) else None
-            bonus = next((token for token in ranked if token != excluded), None)
-            if bonus is None:
-                continue
-            key = (accepted, bonus)
-            self.branches[key] = DraftNode(
-                DraftStream([*prefix, *self.window[:accepted], bonus], capacity),
-                source=self.active,
-                prefetched=defer_execution,
-            )
-            created += 1
+            bonuses = [token for token in ranked if token != excluded][:quota]
+            for bonus in bonuses:
+                key = (accepted, bonus)
+                if key in self.branches:
+                    continue
+                self.branches[key] = DraftNode(
+                    DraftStream([*prefix, *self.window[:accepted], bonus], capacity),
+                    source=self.active,
+                    prefetched=defer_execution,
+                )
+                created += 1
         return created
 
     def commit(self, tokens: list[int], preserve_inflight: bool = False) -> str:

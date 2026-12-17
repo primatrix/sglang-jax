@@ -275,6 +275,9 @@ def _gather_draft_ranked(ranked, source_rows):
     return jnp.where(source_rows[:, None] >= 0, selected, 0)
 
 
+_DRAFT_TOPK = 4
+
+
 @partial(jax.profiler.annotate_function, name="standalone/draft/precompile_compaction")
 def _precompile_draft_compaction(worker) -> int:
     """Warm only tiny token gathers; full-model signatures stay bucket-local."""
@@ -282,7 +285,7 @@ def _precompile_draft_compaction(worker) -> int:
     variants = 0
     for source in buckets:
         ranked = jax.device_put(
-            np.zeros((source, 2), np.int32), NamedSharding(worker.mesh, P("data", None))
+            np.zeros((source, _DRAFT_TOPK), np.int32), NamedSharding(worker.mesh, P("data", None))
         )
         for destination in buckets:
             if destination > source:
@@ -394,12 +397,15 @@ def _dispatch_draft_step(
 
     runner = worker.model_runner
     if batch.forward_mode.is_decode() and previous_ranked is None:
+        zeros = np.zeros_like(batch.input_ids)
         previous_ranked = _prepare_device_array(
-            np.stack([batch.input_ids, np.zeros_like(batch.input_ids)], axis=1),
+            np.stack([batch.input_ids] + [zeros] * (_DRAFT_TOPK - 1), axis=1),
             NamedSharding(worker.mesh, P("data", None)),
         )
     if not hasattr(worker, "_ssd_step"):
-        step = _build_standalone_draft_step(lambda logits: _draft_topk(logits, worker.mesh, 2))
+        step = _build_standalone_draft_step(
+            lambda logits: _draft_topk(logits, worker.mesh, _DRAFT_TOPK)
+        )
         worker._ssd_step = _AotStep(
             step,
             worker,
@@ -1350,6 +1356,24 @@ class _DraftEngine:
             work = following.work
             pending, misses, started = next_pending, next_misses, next_started
 
+    def _saguaro_fanout_budget(self) -> dict[int, int] | None:
+        """Batch-size-aware Saguaro geometric fan-out per accepted length.
+
+        - BS=1 with Draft capacity >= 8 and K=3: geometric [3, 2, 2, 1] = 8 branches
+          (more top-k recovery guesses on earlier reject positions).
+        - BS=2: 2 branches/req ({0: 1, K: 1}) -> 4 Draft rows total.
+        - BS>=3: 1 all-accepted branch/req ({K: 1}) to avoid 4*BS Draft blowup.
+        """
+        active_reqs = len(self.requests)
+        k = self.draft_tokens
+        if active_reqs <= 1:
+            if self.draft_batch_limit >= 8 and k == 3:
+                return {0: 3, 1: 2, 2: 2, 3: 1}
+            return None
+        if active_reqs == 2:
+            return {0: 1, k: 1}
+        return {k: 1}
+
     def _produce(self) -> None:
         owned: set[DraftNode] = set()
         while True:
@@ -1361,16 +1385,19 @@ class _DraftEngine:
                 if self.stopping:
                     self.draft_kv.free_many(owned)
                     return
+                fanout = self._saguaro_fanout_budget()
                 for state in self.requests.values():
                     active = state.active
                     if state.window is None and active.stream.ahead >= self.draft_tokens:
                         state.plan(list(islice(active.stream.candidates, self.draft_tokens)))
                     if self._ready_for_branch_cohort(state):
-                        self.stats["branches_created"] += state.prepare_branches(self.capacity)
+                        self.stats["branches_created"] += state.prepare_branches(
+                            self.capacity, fanout_by_accept=fanout
+                        )
                     elif state.window is not None:
                         self.stats["branch_expansion_deferred"] += 1
                         self.stats["branches_prefetched"] += state.prepare_branches(
-                            self.capacity, defer_execution=True
+                            self.capacity, defer_execution=True, fanout_by_accept=fanout
                         )
                 live = self._live_nodes()
                 dead = owned - live

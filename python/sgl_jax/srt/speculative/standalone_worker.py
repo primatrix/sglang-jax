@@ -766,9 +766,25 @@ class StandaloneWorker:
                             self.stats["ssd_active_ready_before_verify"] += 1
                         else:
                             self.stats["ssd_active_not_ready_before_verify"] += 1
+                partial_fallback = False
                 if require_neural:
-                    with timing.span("target.wait_candidates", rows=timing_rows):
-                        self._wait_for_ssd_neural(states, limits)
+                    if len(reqs) >= 2 and any(
+                        state is not None and limit > 0 and len(state.candidates) >= limit
+                        for state, limit in zip(states, limits, strict=True)
+                    ):
+                        # Saguaro batch-size-aware fallback: never stall a multi-request
+                        # batch waiting for a single branch-missed request to repair.
+                        # Verify ready requests immediately while Draft repairs missed rows
+                        # in parallel during this Target verify pass.
+                        partial_fallback = True
+                        if any(
+                            state is not None and limit > 0 and len(state.candidates) < limit
+                            for state, limit in zip(states, limits, strict=True)
+                        ):
+                            self.stats["ssd_saguaro_fallbacks"] += 1
+                    else:
+                        with timing.span("target.wait_candidates", rows=timing_rows):
+                            self._wait_for_ssd_neural(states, limits)
                 waiting = [
                     state
                     for state, limit in zip(states, limits, strict=True)
@@ -784,9 +800,14 @@ class StandaloneWorker:
                 for state, limit in zip(states, limits, strict=True):
                     ready = list(state.candidates[:limit]) if state is not None else []
                     self.stats["model_candidates"] += len(ready)
-                    if require_neural and len(ready) != limit:
+                    if require_neural and not partial_fallback and len(ready) != limit:
                         raise RuntimeError("SSD neural proposal changed before verification")
-                    if not require_neural and state is not None and not ready and limit:
+                    if (
+                        (not require_neural or partial_fallback)
+                        and state is not None
+                        and not ready
+                        and limit
+                    ):
                         ready = ngram_proposals(state.committed, limit)
                         self.stats["ngram_candidates"] += len(ready)
                     candidates.append(ready)
