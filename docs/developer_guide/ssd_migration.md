@@ -48,10 +48,9 @@ python -m sgl_jax.launch_server \
   --speculative-draft-device-indexes 6 7
 ```
 
-## Local CPU AOT Smoke Test
+## Local CPU Unit Tests
 
 ```bash
 USE_DEVICE_TYPE=cpu JAX_PLATFORMS=cpu JAX_NUM_CPU_DEVICES=8 \
-SGLANG_JAX_AOT_DISPATCH=1 uv run --project python \
-python benchmark/ssd/cpu_aot_smoke.py --output-dir /tmp/ssd-cpu-aot
+uv run --project python pytest -q python/sgl_jax/test/speculative/test_standalone_*.py
 ```
