@@ -699,7 +699,7 @@ class _DraftEngine:
                 if is_ssd:
                     pending, misses = _predict_step_async(self.draft, work)
                     jax.block_until_ready(pending)
-                    if count is None and hasattr(self.draft, "mesh"):
+                    if hasattr(self.draft, "mesh"):
                         sharding = getattr(self.draft, "_ssd_page_copy_sharding", None)
                         if sharding is None:
                             sharding = self.draft._ssd_page_copy_sharding = NamedSharding(
@@ -1357,12 +1357,12 @@ class _DraftEngine:
             pending, misses, started = next_pending, next_misses, next_started
 
     def _saguaro_fanout_budget(self) -> dict[int, int] | None:
-        """Batch-size-aware Saguaro geometric fan-out per accepted length.
+        """Batch-size-aware Saguaro geometric fan-out targeting <= 8 Draft rows.
 
-        - BS=1 with Draft capacity >= 8 and K=3: geometric [3, 2, 2, 1] = 8 branches
-          (more top-k recovery guesses on earlier reject positions).
-        - BS=2: 2 branches/req ({0: 1, K: 1}) -> 4 Draft rows total.
-        - BS>=3: 1 all-accepted branch/req ({K: 1}) to avoid 4*BS Draft blowup.
+        - BS=1 (limit >= 8, K=3): geometric {0: 3, 1: 2, 2: 2, 3: 1} = 8 branches.
+        - BS=2 (limit >= 8): all K+1 branches/req = 8 rows (None -> uniform 1 each).
+        - BS=3..4 (limit >= 8): 2 branches/req ({0: 1, K: 1}) = 6..8 rows.
+        - BS>=5: 1 all-accepted bonus branch/req ({K: 1}) to avoid 4*BS blowup.
         """
         active_reqs = len(self.requests)
         k = self.draft_tokens
@@ -1371,7 +1371,9 @@ class _DraftEngine:
                 return {0: 3, 1: 2, 2: 2, 3: 1}
             return None
         if active_reqs == 2:
-            return {0: 1, k: 1}
+            return None if self.draft_batch_limit >= 8 else {0: 1, k: 1}
+        if active_reqs <= 4:
+            return {0: 1, k: 1} if self.draft_batch_limit >= 8 else {k: 1}
         return {k: 1}
 
     def _produce(self) -> None:
@@ -1499,6 +1501,7 @@ class _DraftEngine:
                 ):
                     copies = getattr(self, "pending_page_copies", [])
                     page_copy_pairs = None
+                    is_decode = all(len(ids) == 1 for ids in inputs)
                     with (
                         jax.profiler.TraceAnnotation("standalone/ssd/draft/copy_kv"),
                         timing.span("draft.copy_kv"),
@@ -1507,8 +1510,16 @@ class _DraftEngine:
                             from jax._src.lib import xla_client as _xc
 
                             copy_started = time.perf_counter()
-                            _, bs_buckets, _ = self.draft.get_precompile_paddings()
-                            draft_bs_bucket, _ = pad_to_bucket(len(nodes), bs_buckets)
+                            token_buckets, bs_buckets, _ = self.draft.get_precompile_paddings()
+                            if is_decode:
+                                draft_bs_bucket, _ = pad_to_bucket(len(nodes), bs_buckets)
+                            else:
+                                num_tokens, _ = pad_to_bucket(
+                                    sum(len(ids) for ids in inputs), token_buckets
+                                )
+                                draft_bs_bucket, _ = pad_to_bucket(
+                                    min(num_tokens, bs_buckets[-1]), bs_buckets
+                                )
                             # Pin page_copy_pairs to the Draft bs_bucket (1 shape per
                             # bs_bucket) instead of independent power-of-2 len(copies)
                             # to eliminate O(bs_buckets * copy_buckets) recompilations.
@@ -1567,7 +1578,6 @@ class _DraftEngine:
                     if slots is None:
                         raise RuntimeError("Draft KV exhausted")
                     rows = np.array([node.req_pool_idx for node in nodes], dtype=np.int32)
-                    is_decode = all(len(ids) == 1 for ids in inputs)
                     direct_packed = None
                     if is_decode:
                         cache = getattr(self.draft, "_standalone_verify_metadata_cache", None)

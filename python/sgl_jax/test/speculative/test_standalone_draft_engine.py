@@ -2144,8 +2144,11 @@ def test_saguaro_geometric_fanout_and_top4_recovery_commit():
     assert worker._saguaro_fanout_budget() is None
     worker.draft_batch_limit = 16
     worker.requests["r2"] = DraftRequest(DraftNode(DraftStream([2], 3)))
-    assert worker._saguaro_fanout_budget() == {0: 1, 3: 1}
+    assert worker._saguaro_fanout_budget() is None
     worker.requests["r3"] = DraftRequest(DraftNode(DraftStream([3], 3)))
+    assert worker._saguaro_fanout_budget() == {0: 1, 3: 1}
+    worker.requests["r4"] = DraftRequest(DraftNode(DraftStream([4], 3)))
+    worker.requests["r5"] = DraftRequest(DraftNode(DraftStream([5], 3)))
     assert worker._saguaro_fanout_budget() == {3: 1}
 
     req = DraftRequest(DraftNode(DraftStream([1, 2, 3], 3)))
@@ -2200,3 +2203,4 @@ def test_saguaro_bs_ge2_non_blocking_partial_fallback(monkeypatch):
     assert result is not None
     assert wait_called is False
     assert worker.stats["ssd_saguaro_fallbacks"] == 1
+    assert worker.stats.get("ngram_candidates", 0) == 0
