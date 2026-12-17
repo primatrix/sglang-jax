@@ -379,27 +379,45 @@ def prepare_overlap_branch_table(
     draft_tokens: int,
     slot_table: np.ndarray,
 ):
-    """Pack Round N candidates + Round N+1 4-branch lookup & physical slot table onto device."""
+    """Pack Round N candidates + Round N+1 multi-recovery branch & physical slot table."""
     width = draft_tokens + 1
+    max_branches = max(8, width)
     slot_len = 2 * width - 1
     assert len(slot_table) == slot_len
-    total = 2 * width + width * draft_tokens + slot_len
+    cands_offset = width + 2 * max_branches
+    slot_offset = cands_offset + max_branches * draft_tokens
+    total = slot_offset + slot_len
     table = np.full(total, -1, dtype=np.int32)
     table[:draft_tokens] = prev_candidates
-    expected_recoveries: dict[int, int] = {}
-    selected_branches: dict[int, tuple[int, ...]] = {}
-    for (acc_len, recovery), cands in branches.items():
-        if (
-            0 <= acc_len < width
-            and len(cands) >= draft_tokens
-            and acc_len not in expected_recoveries
-        ):
-            expected_recoveries[acc_len] = int(recovery)
-            selected_branches[acc_len] = tuple(int(t) for t in cands[:draft_tokens])
-            table[width + acc_len] = int(recovery)
-            start = 2 * width + acc_len * draft_tokens
-            table[start : start + draft_tokens] = selected_branches[acc_len]
-    slot_offset = 2 * width + width * draft_tokens
+    selected_branches: dict[tuple[int, int], tuple[int, ...]] = {}
+    slot_idx = 0
+    # Guarantee at least one entry per acc_len first, then fill remaining slots
+    # with Saguaro Top-3/Top-4 recovery branches up to max_branches.
+    ordered = sorted(branches.items(), key=lambda kv: kv[0][0])
+    seen_acc: set[int] = set()
+    primary: list[tuple[tuple[int, int], tuple[int, ...]]] = []
+    extra: list[tuple[tuple[int, int], tuple[int, ...]]] = []
+    for (acc_len, recovery), cands in ordered:
+        if not (0 <= acc_len < width and len(cands) >= draft_tokens):
+            continue
+        if acc_len not in seen_acc:
+            seen_acc.add(acc_len)
+            primary.append(((acc_len, int(recovery)), cands))
+        else:
+            extra.append(((acc_len, int(recovery)), cands))
+    for (acc_len, recovery), cands in (*primary, *extra):
+        if slot_idx >= max_branches:
+            break
+        key = (acc_len, recovery)
+        if key in selected_branches:
+            continue
+        cands_t = tuple(int(t) for t in cands[:draft_tokens])
+        selected_branches[key] = cands_t
+        table[width + slot_idx] = acc_len
+        table[width + max_branches + slot_idx] = recovery
+        start = cands_offset + slot_idx * draft_tokens
+        table[start : start + draft_tokens] = cands_t
+        slot_idx += 1
     table[slot_offset : slot_offset + slot_len] = slot_table
     cache = getattr(worker, "_standalone_verify_metadata_cache", None)
     if cache is None:
@@ -407,7 +425,7 @@ def prepare_overlap_branch_table(
     table_dev = cache.upload(
         table, cache._data_sharding(worker.mesh), "overlap_branch_table", owned=True
     )
-    return table_dev, expected_recoveries, selected_branches
+    return table_dev, selected_branches
 
 
 def predict_fused_verify_overlap(

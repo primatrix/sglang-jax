@@ -2140,6 +2140,9 @@ def test_saguaro_geometric_fanout_and_top4_recovery_commit():
     worker.draft_tokens = 3
     worker.draft_batch_limit = 16
     assert worker._saguaro_fanout_budget() == {0: 3, 1: 2, 2: 2, 3: 1}
+    worker.draft_tokens = 5
+    assert worker._saguaro_fanout_budget() == {0: 2, 1: 2, 2: 1, 3: 1, 4: 1, 5: 1}
+    worker.draft_tokens = 3
     worker.draft_batch_limit = 4
     assert worker._saguaro_fanout_budget() is None
     worker.draft_batch_limit = 16

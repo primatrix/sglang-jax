@@ -983,18 +983,23 @@ def _resolve_ssd_overlap_packed(
     else:
         p_base, p_prev, p_table = packed_base, prev_predictions, branch_table
 
+    max_branches = max(8, width)
     prev_cands = p_table[:k]
     prev_preds = p_prev[:width]
     matches = prev_cands == prev_preds[:k]
     acc_len = jnp.sum(jnp.cumprod(matches.astype(jnp.int32)))
     actual_recovery = prev_preds[acc_len]
 
-    expected_rec = p_table[width + acc_len]
-    hit = (expected_rec >= 0) & (actual_recovery == expected_rec)
-    selected_cands = jax.lax.dynamic_slice(p_table, (2 * width + acc_len * k,), (k,))
+    b_accs = p_table[width : width + max_branches]
+    b_recs = p_table[width + max_branches : width + 2 * max_branches]
+    b_match = (b_accs == acc_len) & (b_recs >= 0) & (b_recs == actual_recovery)
+    hit = jnp.any(b_match)
+    hit_idx = jnp.argmax(b_match.astype(jnp.int32))
+    cands_offset = width + 2 * max_branches
+    selected_cands = jax.lax.dynamic_slice(p_table, (cands_offset + hit_idx * k,), (k,))
     next_tokens = jnp.concatenate([actual_recovery[None], selected_cands], axis=0)
 
-    slot_offset = 2 * width + width * k
+    slot_offset = cands_offset + max_branches * k
     shifted_slots = jax.lax.dynamic_slice(p_table, (slot_offset + acc_len,), (width,))
     masked_slots = jnp.where(hit, shifted_slots, jnp.int32(-1))
 

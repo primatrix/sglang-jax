@@ -884,9 +884,12 @@ def test_overlap_resolve_packed_matches_synchronous_and_masks_miss(acc_len, miss
     s0 = 3  # anchor end; Round N verifies [2, 3, 4, 5], all intra-page for page_size=16
     base_slot = int(pool.req_to_token[row, s0 - 1])
     prev_cands = [11, 12, 13]
-    actual_rec = 99 if miss else (50 + acc_len)
+    actual_rec = 99 if miss else (80 if acc_len == 0 else (50 + acc_len))
     prev_preds = prev_cands[:acc_len] + [actual_rec] + [0] * (3 - acc_len)
     branches = {(a, 50 + a): (60 + a * 3, 61 + a * 3, 62 + a * 3) for a in range(4)}
+    # Include Saguaro Top-3/Top-4 recovery branches at acc_len=0 to verify multi-recovery lookup.
+    branches[(0, 70)] = (71, 72, 73)
+    branches[(0, 80)] = (81, 82, 83)
 
     with jax.set_mesh(mesh):
         base_work = _worker_batch(
@@ -902,7 +905,10 @@ def test_overlap_resolve_packed_matches_synchronous_and_masks_miss(acc_len, miss
         worker._standalone_verify_metadata_cache = cache
         prepared_base, _, logits_base, packed_base = cache.prepare_packed(worker, base_work)
         slot_table = np.arange(base_slot + 1, base_slot + 8, dtype=np.int32)
-        table_dev, _, _ = prepare_overlap_branch_table(worker, prev_cands, branches, 3, slot_table)
+        table_dev, selected_branches = prepare_overlap_branch_table(
+            worker, prev_cands, branches, 3, slot_table
+        )
+        assert (0, 80) in selected_branches
         prev_preds_dev = jax.device_put(
             np.asarray(prev_preds, dtype=np.int32), NamedSharding(mesh, P("data"))
         )
@@ -1097,7 +1103,7 @@ def test_overlap_verify_step_matches_sync_and_preserves_kv_on_miss():
         )
         assert base1_o is not None
         slot_table = np.arange(base_slot + 1, base_slot + 8, dtype=np.int32)
-        tbl_hit, _, _ = prepare_overlap_branch_table(
+        tbl_hit, _ = prepare_overlap_branch_table(
             ov_w, round0_tokens[1:], branches_hit, 3, slot_table
         )
         preds1_o, misses1 = predict_fused_verify_overlap(
@@ -1113,7 +1119,7 @@ def test_overlap_verify_step_matches_sync_and_preserves_kv_on_miss():
         # Overlap Branch MISS must leave KV 100% untouched and skip recompilation!
         kv_before_miss = np.asarray(ov_w.model_runner.memory_pools.token_to_kv_pool.arr).copy()
         branches_miss = {(a, (rec0 + 1) % 17): (1, 2, 3) for a in range(4)}
-        tbl_miss, _, _ = prepare_overlap_branch_table(
+        tbl_miss, _ = prepare_overlap_branch_table(
             ov_w, round0_tokens[1:], branches_miss, 3, slot_table
         )
         _, misses2 = predict_fused_verify_overlap(

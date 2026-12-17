@@ -1359,19 +1359,30 @@ class _DraftEngine:
     def _saguaro_fanout_budget(self) -> dict[int, int] | None:
         """Batch-size-aware Saguaro geometric fan-out targeting <= 8 Draft rows.
 
-        - BS=1 (limit >= 8, K=3): geometric {0: 3, 1: 2, 2: 2, 3: 1} = 8 branches.
-        - BS=2 (limit >= 8): all K+1 branches/req = 8 rows (None -> uniform 1 each).
+        - BS=1 (limit >= 8, 3 <= K <= 6): 8 total branches, starting with 1 per
+          accept position and allocating extra recovery slots geometrically from
+          position 0 (e.g. K=3 -> {0:3,1:2,2:2,3:1}, K=5 -> {0:2,1:2,2:1,3:1,4:1,5:1}).
+        - BS=2 (limit >= 2*(K+1)): all K+1 branches/req (None -> uniform 1 each).
         - BS=3..4 (limit >= 8): 2 branches/req ({0: 1, K: 1}) = 6..8 rows.
         - BS>=5: 1 all-accepted bonus branch/req ({K: 1}) to avoid 4*BS blowup.
         """
         active_reqs = len(self.requests)
         k = self.draft_tokens
         if active_reqs <= 1:
-            if self.draft_batch_limit >= 8 and k == 3:
-                return {0: 3, 1: 2, 2: 2, 3: 1}
+            if self.draft_batch_limit >= 8 and 3 <= k <= 6:
+                if k == 3:
+                    return {0: 3, 1: 2, 2: 2, 3: 1}
+                budget = {pos: 1 for pos in range(k + 1)}
+                extra = 8 - (k + 1)
+                pos = 0
+                while extra > 0:
+                    budget[pos] += 1
+                    extra -= 1
+                    pos = (pos + 1) % k
+                return budget
             return None
         if active_reqs == 2:
-            return None if self.draft_batch_limit >= 8 else {0: 1, k: 1}
+            return None if self.draft_batch_limit >= 2 * (k + 1) else {0: 1, k: 1}
         if active_reqs <= 4:
             return {0: 1, k: 1} if self.draft_batch_limit >= 8 else {k: 1}
         return {k: 1}

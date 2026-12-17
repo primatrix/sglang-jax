@@ -150,8 +150,7 @@ class _PendingOverlap:
     prev_start: int
     width: int
     draft_tokens: int
-    expected_recoveries: dict[int, int]
-    selected_branches: dict[int, tuple[int, ...]]
+    selected_branches: dict[tuple[int, int], tuple[int, ...]]
     ids: Any
     misses: int
     bid: int
@@ -655,7 +654,9 @@ class StandaloneWorker:
             prepared, _, logits_metadata, packed_base = direct_base
 
             deadline = time.perf_counter() + wait_budget_s
+            max_branches = max(8, width)
             extracted: dict[tuple[int, int], tuple[int, ...]] = {}
+            all_acc_ready_at: float | None = None
             with self.condition:
                 while True:
                     if (
@@ -668,25 +669,32 @@ class StandaloneWorker:
                     extracted = _extract_overlap_branches(
                         state.branch_candidates, prev_candidates, self.draft_tokens
                     )
-                    if len(extracted) >= width:
+                    covered_acc = len({acc for acc, _ in extracted})
+                    if len(extracted) >= max_branches and covered_acc >= width:
                         break
+                    if covered_acc >= width:
+                        now = time.perf_counter()
+                        if all_acc_ready_at is None:
+                            all_acc_ready_at = now
+                        elif now - all_acc_ready_at >= 0.0003:
+                            break
                     if hasattr(prev_ids, "is_ready") and prev_ids.is_ready():
                         return
                     left = deadline - time.perf_counter()
                     if left <= 0:
                         break
-                    self.condition.wait(timeout=min(left, 0.0005))
+                    self.condition.wait(timeout=min(left, 0.0003))
 
             # Never launch with a partial branch table or after Round N already finished.
-            if len(extracted) < width:
+            if len({acc for acc, _ in extracted}) < width:
                 return
             if hasattr(prev_ids, "is_ready") and prev_ids.is_ready():
                 return
 
-            table_dev, expected_recoveries, selected_branches = prepare_overlap_branch_table(
+            table_dev, selected_branches = prepare_overlap_branch_table(
                 self.target, prev_candidates, extracted, self.draft_tokens, slot_table
             )
-            if len(expected_recoveries) < width:
+            if len({acc for acc, _ in selected_branches}) < width:
                 return
             next_bid = acc_global_bid()
             next_ids, next_misses = predict_fused_verify_overlap(
@@ -708,7 +716,6 @@ class StandaloneWorker:
             prev_start=prev_start,
             width=width,
             draft_tokens=self.draft_tokens,
-            expected_recoveries=expected_recoveries,
             selected_branches=selected_branches,
             ids=next_ids,
             misses=next_misses,
@@ -874,10 +881,10 @@ class StandaloneWorker:
                 ):
                     s_cur = int(starts[0])
                     acc_prev = s_cur - 1 - pending.prev_start
+                    key_prev = (acc_prev, int(info.input_ids[0]))
                     if (
-                        acc_prev in pending.expected_recoveries
-                        and int(info.input_ids[0]) == pending.expected_recoveries[acc_prev]
-                        and tuple(candidates[0]) == pending.selected_branches[acc_prev]
+                        key_prev in pending.selected_branches
+                        and tuple(candidates[0]) == pending.selected_branches[key_prev]
                     ):
                         overlap_hit = True
                 if not overlap_hit:
@@ -888,10 +895,10 @@ class StandaloneWorker:
                 if states[0] is not None:
                     win = states[0].overlap_window
                     win.append(1 if overlap_hit else 0)
-                    if not overlap_hit and len(win) >= 4 and (sum(win) / len(win)) < 0.85:
-                        # Below the ~84% break-even hit rate, speculative Overlap-1
-                        # wastes more TPU compute on misses than it hides on hits.
-                        states[0].overlap_cooldown = 16
+                    if not overlap_hit and len(win) >= 6 and (sum(win) / len(win)) < 0.78:
+                        # Below break-even hit rate, speculative Overlap-1 wastes
+                        # more TPU compute on misses than it hides on hits.
+                        states[0].overlap_cooldown = 8
 
             if overlap_hit:
                 assert pending is not None
