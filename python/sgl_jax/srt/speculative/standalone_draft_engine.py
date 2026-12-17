@@ -692,7 +692,7 @@ class _DraftEngine:
         token_buckets, bs_buckets, _ = self.draft.get_precompile_paddings()
         self.draft_batch_limit = bs_buckets[-1]
         self.draft_token_limit = token_buckets[-1]
-        self.prefill_chunk = min(256, token_buckets[-1])
+        self.prefill_chunk = min(512, token_buckets[-1])
         if not args.disable_precompile:
             self._precompile_draft()
         logger.info(
@@ -770,6 +770,20 @@ class _DraftEngine:
                 if is_ssd:
                     pending, misses = _predict_step_async(self.draft, work)
                     jax.block_until_ready(pending)
+                    if count is None and hasattr(self.draft, "mesh"):
+                        sharding = getattr(self.draft, "_ssd_page_copy_sharding", None)
+                        if sharding is None:
+                            sharding = self.draft._ssd_page_copy_sharding = NamedSharding(
+                                self.draft.mesh, P()
+                            )
+                        dummy_pairs = jax.device_put(
+                            np.zeros((2, batch_size), dtype=np.int32), sharding
+                        )
+                        pending_copy, copy_misses = _predict_step_async(
+                            self.draft, work, page_copy_pairs=dummy_pairs
+                        )
+                        jax.block_until_ready(pending_copy)
+                        misses += copy_misses
                 else:
                     _, misses = _predict(self.draft, work, top_k=1)
             finally:
@@ -1543,7 +1557,16 @@ class _DraftEngine:
                             from jax._src.lib import xla_client as _xc
 
                             copy_started = time.perf_counter()
-                            bucket = 1 << (len(copies) - 1).bit_length()
+                            _, bs_buckets, _ = self.draft.get_precompile_paddings()
+                            draft_bs_bucket, _ = pad_to_bucket(len(nodes), bs_buckets)
+                            # Pin page_copy_pairs to the Draft bs_bucket (1 shape per
+                            # bs_bucket) instead of independent power-of-2 len(copies)
+                            # to eliminate O(bs_buckets * copy_buckets) recompilations.
+                            bucket = (
+                                draft_bs_bucket
+                                if len(copies) <= draft_bs_bucket
+                                else (1 << (len(copies) - 1).bit_length())
+                            )
                             pairs = np.asarray(copies, dtype=np.int32)
                             pairs = pairs[np.argsort(pairs[:, 1], kind="stable")]
                             padded = np.pad(

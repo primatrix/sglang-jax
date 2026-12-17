@@ -8,7 +8,7 @@ import os
 import queue
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -97,6 +97,8 @@ class _TargetRequest:
     outcome_sent_round: int | None = None
     plan_sent_round: int | None = None
     plan_sent_candidates: tuple[int, ...] = ()
+    overlap_window: deque[int] = field(default_factory=lambda: deque(maxlen=16))
+    overlap_cooldown: int = 0
     round_starts: dict[int, int] = field(default_factory=dict)
     branch_candidates: dict[tuple[int, ...], tuple[int, ...]] = field(default_factory=dict)
 
@@ -560,6 +562,10 @@ class StandaloneWorker:
             or width != self.draft_tokens + 1
         ):
             return
+        if state.overlap_cooldown > 0:
+            state.overlap_cooldown -= 1
+            self.stats["ssd_overlap_paused"] += 1
+            return
         remaining = req.sampling_params.max_new_tokens - len(req.output_ids)
         if remaining < 2 * width:
             return
@@ -852,6 +858,13 @@ class StandaloneWorker:
                     if pending.extra_page_base is not None:
                         allocator.free(np.array([pending.extra_page_base], dtype=np.int32))
                     self.stats["ssd_overlap_misses"] += 1
+                if states[0] is not None:
+                    win = states[0].overlap_window
+                    win.append(1 if overlap_hit else 0)
+                    if not overlap_hit and len(win) >= 4 and (sum(win) / len(win)) < 0.85:
+                        # Below the ~84% break-even hit rate, speculative Overlap-1
+                        # wastes more TPU compute on misses than it hides on hits.
+                        states[0].overlap_cooldown = 16
 
             if overlap_hit:
                 assert pending is not None
@@ -895,6 +908,22 @@ class StandaloneWorker:
                         ]
                     )
                 bid = acc_global_bid()
+                # Pin each bs_bucket to a single verify token bucket
+                # (bs_bucket * (draft_tokens + 1)) to avoid O(bs_buckets * token_buckets)
+                # XLA compilations as concurrent batches drain from BS=32 down to BS=1.
+                _, target_bs_buckets, _ = self.target.get_precompile_paddings()
+                bs_bucket = next(
+                    (b for b in target_bs_buckets if b >= len(rows)), target_bs_buckets[-1]
+                )
+                target_verify_tokens = min(
+                    self.verify_buckets[-1],
+                    max(int(widths.sum()), bs_bucket * (self.draft_tokens + 1)),
+                )
+                pinned_bucket = next(
+                    (b for b in self.verify_buckets if b >= target_verify_tokens),
+                    self.verify_buckets[-1],
+                )
+                step_verify_buckets = [pinned_bucket]
                 if _predict is _DEFAULT_PREDICT and can_use_packed_verify(self.target):
                     cache = getattr(self.target, "_standalone_verify_metadata_cache", None)
                     if cache is not None:
@@ -906,7 +935,7 @@ class StandaloneWorker:
                                 widths,
                                 inputs,
                                 slots,
-                                self.verify_buckets,
+                                step_verify_buckets,
                             )
                 work = (
                     None
@@ -919,7 +948,7 @@ class StandaloneWorker:
                         inputs,
                         slots,
                         decode=bool(np.all(widths == 1)),
-                        verify_buckets=self.verify_buckets,
+                        verify_buckets=step_verify_buckets,
                     )
                 )
         with (
