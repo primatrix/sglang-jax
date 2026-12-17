@@ -519,6 +519,29 @@ class StandaloneWorker:
                         started = time.perf_counter()
                         self.stats["ssd_neural_wait_batches"] += 1
                         self.stats["ssd_neural_wait_requests"] += len(pending)
+                    elif time.perf_counter() - started > 30.0:
+                        details = [
+                            (
+                                st.key.rid,
+                                st.round_id,
+                                len(st.candidates),
+                                lim,
+                                len(st.committed),
+                                len(st.branch_candidates),
+                            )
+                            for st, _, lim in expected
+                            if len(st.candidates) < lim
+                        ]
+                        logger.error(
+                            "SSD neural wait timed out after %.1fs (transport_alive=%s): "
+                            "pending(rid,round,have,need,committed,branches)=%s",
+                            time.perf_counter() - started,
+                            self.transport.is_alive(),
+                            details,
+                        )
+                        raise TimeoutError(
+                            f"SSD neural wait timed out for {len(details)} request(s): {details}"
+                        )
                     self.condition.wait(timeout=0.1)
             finally:
                 if started is not None:
