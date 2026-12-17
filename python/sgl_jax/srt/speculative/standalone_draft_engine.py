@@ -118,6 +118,7 @@ def _worker_batch(
     decode=False,
     verify_buckets=None,
     allocated_ends=None,
+    skip_cache_loc: bool = False,
 ):
     pool, allocator = worker.get_memory_pool()
     token_buckets, bs_buckets, cache_buckets = worker.get_precompile_paddings()
@@ -142,14 +143,17 @@ def _worker_batch(
             else _pad(np.cumsum(widths) - 1, batch_size)
         )
 
-    cache_loc = np.zeros(cache_buckets[bucket], dtype=np.int32)
-    page_size = allocator.page_size
-    offset = 0
-    for row, end in zip(rows, ends if allocated_ends is None else allocated_ends, strict=True):
-        page_starts = pool.req_to_token[row, :end:page_size]
-        size = len(page_starts) * page_size
-        cache_loc[offset : offset + size : page_size] = page_starts
-        offset += size
+    if skip_cache_loc:
+        cache_loc = np.empty(0, dtype=np.int32)
+    else:
+        cache_loc = np.zeros(cache_buckets[bucket], dtype=np.int32)
+        page_size = allocator.page_size
+        offset = 0
+        for row, end in zip(rows, ends if allocated_ends is None else allocated_ends, strict=True):
+            page_starts = pool.req_to_token[row, :end:page_size]
+            size = len(page_starts) * page_size
+            cache_loc[offset : offset + size : page_size] = page_starts
+            offset += size
 
     if decode:
         input_ids = _pad(np.array([ids[0] for ids in tokens], dtype=np.int32), num_tokens)
@@ -484,87 +488,6 @@ def _copy_draft_pages_impl(
         )
         for buffer in buffers
     ]
-
-
-def _build_copy_draft_pages_fn(
-    *,
-    sources_are_sorted: bool,
-    destinations_are_sorted: bool,
-    sources_unique: bool,
-    destinations_unique: bool,
-):
-    @partial(jax.jit, donate_argnums=(0,))
-    @jax.named_scope("standalone/ssd/kv/copy_private_pages")
-    def _copy_pairs(buffers, pairs):
-        sources = pairs[0]
-        destinations = pairs[1]
-        return [
-            buffer.at[destinations].set(
-                buffer.at[sources].get(
-                    out_sharding=NamedSharding(
-                        jax.typeof(buffer).sharding.mesh,
-                        P(None, *jax.typeof(buffer).sharding.spec[1:]),
-                    ),
-                    indices_are_sorted=sources_are_sorted,
-                    unique_indices=sources_unique,
-                ),
-                out_sharding=jax.typeof(buffer).sharding,
-                indices_are_sorted=destinations_are_sorted,
-                unique_indices=destinations_unique,
-            )
-            for buffer in buffers
-        ]
-
-    return _copy_pairs
-
-
-def _copy_draft_pages_aot(worker, buffers, pairs_host):
-    """Dispatch private-tail copies through AotDispatcher with a single H2D transfer."""
-    from jax._src.lib import xla_client as _xc
-
-    from sgl_jax.srt.model_executor.aot_dispatch import AotDispatcher
-
-    sources = pairs_host[0]
-    destinations = pairs_host[1]
-    flags = (
-        bool(np.all(sources[:-1] <= sources[1:])),
-        bool(np.all(destinations[:-1] <= destinations[1:])),
-        len(np.unique(sources)) == len(sources),
-        len(np.unique(destinations)) == len(destinations),
-    )
-    dispatchers = getattr(worker, "_ssd_page_copy_dispatchers", None)
-    if dispatchers is None:
-        dispatchers = worker._ssd_page_copy_dispatchers = {}
-    dispatcher = dispatchers.get(flags)
-    if dispatcher is None:
-        fn = _build_copy_draft_pages_fn(
-            sources_are_sorted=flags[0],
-            destinations_are_sorted=flags[1],
-            sources_unique=flags[2],
-            destinations_unique=flags[3],
-        )
-        dispatcher = dispatchers[flags] = AotDispatcher(
-            fn,
-            stable_call_args=(),
-            stable_flat_args=(),
-            name="ssd-draft-page-copy",
-            always_enable=True,
-        )
-    sharding = getattr(worker, "_ssd_page_copy_sharding", None)
-    if sharding is None:
-        sharding = worker._ssd_page_copy_sharding = NamedSharding(worker.mesh, P())
-    fast_meta = getattr(worker, "_ssd_page_copy_put_meta", None)
-    if fast_meta is not None and fast_meta[0] == pairs_host.shape:
-        _, aval, devs, n_devs = fast_meta
-        pairs_dev = _xc.batched_device_put(aval, sharding, [pairs_host] * n_devs, devs)
-    else:
-        pairs_dev = jax.device_put(pairs_host, sharding)
-        if len(worker.mesh.local_devices) == worker.mesh.size:
-            devs = list(worker.mesh.local_devices)
-            worker._ssd_page_copy_put_meta = (pairs_host.shape, pairs_dev.aval, devs, len(devs))
-    with jax.set_mesh(worker.mesh):
-        out = dispatcher(buffers, pairs_dev)
-    return out, dispatcher.last_call_missed
 
 
 def _copy_draft_pages(buffers, sources, destinations):
@@ -1631,48 +1554,17 @@ class _DraftEngine:
                                 slots,
                                 None,
                             )
-                    if direct_packed is not None:
-                        _, bs_buckets, _ = self.draft.get_precompile_paddings()
-                        batch_size, _ = pad_to_bucket(len(rows), bs_buckets)
-                        work = ModelWorkerBatch(
-                            bid=0,
-                            forward_mode=ForwardMode.DECODE,
-                            input_ids=_pad(
-                                np.array([ids[0] for ids in inputs], dtype=np.int32), batch_size
-                            ),
-                            real_input_ids_len=len(rows),
-                            seq_lens=_pad(starts + 1, batch_size),
-                            out_cache_loc=_pad(slots, batch_size, -1),
-                            req_pool_indices=_pad(rows, batch_size),
-                            sampling_info=None,  # type: ignore[arg-type]
-                            positions=_pad(starts, batch_size),
-                            cache_loc=np.empty(0, dtype=np.int32),
-                            return_logprob=False,
-                            return_output_logprob_only=False,
-                            top_logprobs_nums=None,
-                            token_ids_logprobs=None,
-                            extend_seq_lens=None,
-                            extend_prefix_lens=None,
-                            extend_logprob_start_lens=None,
-                            extend_input_logprob_token_ids=None,
-                            logits_indices=None,
-                            real_bs=len(rows),
-                            real_bs_per_dp=[len(rows)],
-                            logits_indices_selector=np.arange(len(rows), dtype=np.int32),
-                            per_dp_bs_size=batch_size,
-                            capture_hidden_mode=CaptureHiddenMode.NULL,
-                        )
-                    else:
-                        work = _worker_batch(
-                            self.draft,
-                            0,
-                            rows,
-                            starts,
-                            inputs,
-                            slots,
-                            decode=is_decode,
-                            allocated_ends=[len(node.processed) for node in nodes],
-                        )
+                    work = _worker_batch(
+                        self.draft,
+                        0,
+                        rows,
+                        starts,
+                        inputs,
+                        slots,
+                        decode=is_decode,
+                        allocated_ends=[len(node.processed) for node in nodes],
+                        skip_cache_loc=direct_packed is not None,
+                    )
                 self._run_split_steps(
                     selected,
                     work,

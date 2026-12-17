@@ -633,21 +633,10 @@ class StandaloneWorker:
             rows = np.array([row], dtype=np.int32)
             next_starts = np.array([prev_start], dtype=np.int32)
             next_widths = np.array([width], dtype=np.int32)
-            if extra_page_base is not None and needed_pages == existing_pages:
+            patch_slot = extra_page_base is not None and needed_pages == existing_pages
+            if patch_slot:
                 req_to_token[row, max_next_page * page_size] = extra_page_base
-                try:
-                    direct_base = cache.prepare_packed_target_direct(
-                        self.target,
-                        rows,
-                        next_starts,
-                        next_widths,
-                        [[0] * width],
-                        slot_table[:width],
-                        self.verify_buckets,
-                    )
-                finally:
-                    req_to_token[row, max_next_page * page_size] = 0
-            else:
+            try:
                 direct_base = cache.prepare_packed_target_direct(
                     self.target,
                     rows,
@@ -658,6 +647,9 @@ class StandaloneWorker:
                     self.verify_buckets,
                     extra_page_id=extra_page_id,
                 )
+            finally:
+                if patch_slot:
+                    req_to_token[row, max_next_page * page_size] = 0
             if direct_base is None:
                 return
             prepared, _, logits_metadata, packed_base = direct_base

@@ -329,27 +329,6 @@ class SchedulerProfilerMixin:
         standalone = getattr(self, "standalone_worker", None)
         if standalone is not None:
             standalone.profile_draft(None)
-            if (
-                getattr(standalone, "mode", None) == "ssd"
-                and self.profiler_output_dir
-                and not self.profiler_output_dir.startswith("gs://")
-            ):
-                try:
-                    from sgl_jax.srt.speculative.standalone_profile_merge import (
-                        merge_ssd_profiles,
-                    )
-
-                    server_args = getattr(self, "server_args", None)
-                    draft_device_indexes = getattr(
-                        server_args, "speculative_draft_device_indexes", None
-                    )
-                    merge_ssd_profiles(
-                        self.profiler_output_dir,
-                        self.profiler_output_dir + "-draft",
-                        draft_device_indexes=draft_device_indexes,
-                    )
-                except Exception:
-                    logger.warning("Failed to merge SSD Target/Draft profiles", exc_info=True)
         self.profile_in_progress = False
         self.profiler_start_forward_ct = None
 

@@ -134,9 +134,7 @@ class AotDispatcher:
         self._compiler_options_fn = compiler_options_fn
         self._enabled = True if always_enable else None  # decided on first call if None
         self.last_call_missed = 0
-        self._packed_target_fast = None
-        self._packed_target_overlap_fast = None
-        self._packed_draft_fast: dict = {}
+        self._packed_fast: dict = {}
 
     def _cache_size(self) -> int:
         if self._enabled:
@@ -145,9 +143,7 @@ class AotDispatcher:
 
     def invalidate(self) -> None:
         self._cache.clear()
-        self._packed_target_fast = None
-        self._packed_target_overlap_fast = None
-        self._packed_draft_fast.clear()
+        self._packed_fast.clear()
 
     def ensure_stable_args(self, stable_call_args: tuple, stable_flat_args: tuple) -> None:
         """Rebind the stable containers if the caller replaced them.
@@ -168,9 +164,7 @@ class AotDispatcher:
         self._stable_flat_args = stable_flat_args
         self._stable_ids = tuple(id(a) for a in stable_flat_args)
         self._cache.clear()
-        self._packed_target_fast = None
-        self._packed_target_overlap_fast = None
-        self._packed_draft_fast.clear()
+        self._packed_fast.clear()
 
     def __call__(self, *dyn_args):
         self.last_call_missed = 0
@@ -256,294 +250,20 @@ class AotDispatcher:
         out_flat = results.consume_with_handlers(out_handlers)
         return jax.tree_util.tree_unflatten(out_tree, out_flat)
 
-    def call_packed_target(self, forward_batch, memory_pools, logits_metadata, packed_inputs):
-        """Zero-flatten fast path for steady-state packed SSD Target verify."""
-        fast = self._packed_target_fast
-        if fast is not None:
-            (
-                exp_fwd_id,
-                exp_logits_id,
-                exp_pools_id,
-                exp_packed_shape,
-                exp_packed_dtype,
-                exp_packed_weak,
-                exp_packed_sharding,
-                exp_packed_layout,
-                kv_pool,
-                kv_len,
-                exp_kv_shape,
-                exp_kv_sharding,
-                kv_start,
-                kv_end,
-                packed_pos,
-                xla_exec,
-                out_handlers,
-                fast_bufs,
-                none_kv,
-            ) = fast
-            kv_list = kv_pool.kv_buffer
-            if (
-                id(forward_batch) == exp_fwd_id
-                and id(logits_metadata) == exp_logits_id
-                and id(memory_pools) == exp_pools_id
-                and isinstance(packed_inputs, _xc.ArrayImpl)
-                and packed_inputs.shape == exp_packed_shape
-                and packed_inputs.dtype == exp_packed_dtype
-                and packed_inputs.weak_type == exp_packed_weak
-                and (
-                    packed_inputs.sharding is exp_packed_sharding
-                    or packed_inputs.sharding == exp_packed_sharding
-                )
-                and (exp_packed_layout is None or packed_inputs.format.layout == exp_packed_layout)
-                and isinstance(kv_list, list)
-                and len(kv_list) == kv_len
-                and (
-                    kv_list[0].sharding is exp_kv_sharding or kv_list[0].sharding == exp_kv_sharding
-                )
-                and kv_list[0].shape == exp_kv_shape
-            ):
-                self.last_call_missed = 0
-                fast_bufs[kv_start:kv_end] = kv_list
-                fast_bufs[packed_pos] = packed_inputs
-                try:
-                    results = xla_exec.execute_sharded(fast_bufs)
-                finally:
-                    fast_bufs[kv_start:kv_end] = none_kv
-                    fast_bufs[packed_pos] = None
-                out_flat = results.consume_with_handlers(out_handlers)
-                return out_flat[0], out_flat[1:]
-
-        predictions, updates = self(forward_batch, memory_pools, logits_metadata, packed_inputs)
-        self._try_capture_packed_target_fast(
-            forward_batch, memory_pools, logits_metadata, packed_inputs, updates
-        )
-        return predictions, updates
-
-    def call_packed_target_overlap(
+    def _call_packed_fast(
         self,
+        tag: str,
         forward_batch,
         memory_pools,
         logits_metadata,
-        packed_base,
-        prev_predictions,
-        branch_table,
+        dyn_args: tuple,
+        extras: tuple,
+        *,
+        has_trailing_out: bool = False,
     ):
-        """Zero-flatten fast path for steady-state Overlap-1 SSD Target verify."""
-        fast = self._packed_target_overlap_fast
-        if fast is not None:
-            (
-                exp_fwd_id,
-                exp_logits_id,
-                exp_pools_id,
-                exp_specs,
-                kv_pool,
-                kv_len,
-                exp_kv_shape,
-                exp_kv_sharding,
-                kv_start,
-                kv_end,
-                extra_positions,
-                xla_exec,
-                out_handlers,
-                fast_bufs,
-                none_kv,
-            ) = fast
-            kv_list = kv_pool.kv_buffer
-            s0, s1, s2 = exp_specs
-            if (
-                id(forward_batch) == exp_fwd_id
-                and id(logits_metadata) == exp_logits_id
-                and id(memory_pools) == exp_pools_id
-                and isinstance(kv_list, list)
-                and len(kv_list) == kv_len
-                and (
-                    kv_list[0].sharding is exp_kv_sharding or kv_list[0].sharding == exp_kv_sharding
-                )
-                and kv_list[0].shape == exp_kv_shape
-                and isinstance(packed_base, _xc.ArrayImpl)
-                and packed_base.shape == s0[0]
-                and packed_base.dtype == s0[1]
-                and packed_base.weak_type == s0[2]
-                and (packed_base.sharding is s0[3] or packed_base.sharding == s0[3])
-                and (s0[4] is None or packed_base.format.layout == s0[4])
-                and isinstance(prev_predictions, _xc.ArrayImpl)
-                and prev_predictions.shape == s1[0]
-                and prev_predictions.dtype == s1[1]
-                and prev_predictions.weak_type == s1[2]
-                and (prev_predictions.sharding is s1[3] or prev_predictions.sharding == s1[3])
-                and (s1[4] is None or prev_predictions.format.layout == s1[4])
-                and isinstance(branch_table, _xc.ArrayImpl)
-                and branch_table.shape == s2[0]
-                and branch_table.dtype == s2[1]
-                and branch_table.weak_type == s2[2]
-                and (branch_table.sharding is s2[3] or branch_table.sharding == s2[3])
-                and (s2[4] is None or branch_table.format.layout == s2[4])
-            ):
-                self.last_call_missed = 0
-                p0, p1, p2 = extra_positions
-                fast_bufs[kv_start:kv_end] = kv_list
-                fast_bufs[p0] = packed_base
-                fast_bufs[p1] = prev_predictions
-                fast_bufs[p2] = branch_table
-                try:
-                    results = xla_exec.execute_sharded(fast_bufs)
-                finally:
-                    fast_bufs[kv_start:kv_end] = none_kv
-                    fast_bufs[p0] = None
-                    fast_bufs[p1] = None
-                    fast_bufs[p2] = None
-                out_flat = results.consume_with_handlers(out_handlers)
-                return out_flat[0], out_flat[1:]
-
-        predictions, updates = self(
-            forward_batch,
-            memory_pools,
-            logits_metadata,
-            packed_base,
-            prev_predictions,
-            branch_table,
-        )
-        self._try_capture_packed_target_overlap_fast(
-            forward_batch,
-            memory_pools,
-            logits_metadata,
-            packed_base,
-            prev_predictions,
-            branch_table,
-            updates,
-        )
-        return predictions, updates
-
-    def _try_capture_packed_target_overlap_fast(
-        self,
-        forward_batch,
-        memory_pools,
-        logits_metadata,
-        packed_base,
-        prev_predictions,
-        branch_table,
-        updates,
-    ) -> None:
-        extras = (packed_base, prev_predictions, branch_table)
-        if not self._enabled or not all(isinstance(arr, _xc.ArrayImpl) for arr in extras):
-            return
-        pools = getattr(memory_pools, "_pools", None)
-        if not isinstance(pools, dict) or len(pools) != 1 or "token_to_kv_pool" not in pools:
-            return
-        kv_pool = pools["token_to_kv_pool"]
-        kv_list = getattr(kv_pool, "kv_buffer", None)
-        if not isinstance(kv_list, list) or not kv_list:
-            return
-        if not isinstance(updates, dict) or set(updates.keys()) != {"token_to_kv_pool"}:
-            return
-        new_kv = updates["token_to_kv_pool"]
-        if not isinstance(new_kv, list) or len(new_kv) != len(kv_list):
-            return
-        dyn_args = (
-            forward_batch,
-            memory_pools,
-            logits_metadata,
-            packed_base,
-            prev_predictions,
-            branch_table,
-        )
-        dyn_leaves, dyn_tree = jax.tree_util.tree_flatten(dyn_args)
-        key = (
-            dyn_tree,
-            tuple(
-                (
-                    (a.shape, a.dtype, a.weak_type)
-                    if isinstance(a, jax.Array)
-                    else ((aval := jax.typeof(a)).shape, aval.dtype, aval.weak_type)
-                )
-                for a in dyn_leaves
-            ),
-        )
-        entry = self._cache.get(key)
-        if entry is None or entry is _FALLBACK:
-            return
-        (
-            xla_exec,
-            out_handlers,
-            _out_tree,
-            call_bufs,
-            n_static,
-            dyn_kept,
-            dyn_shardings,
-            dyn_layouts,
-            _dyn_copy,
-            _accepted_shardings,
-            _accepted_formats,
-        ) = entry
-        if len(out_handlers) != 1 + len(kv_list):
-            return
-        kv_ids = {id(b): idx for idx, b in enumerate(kv_list)}
-        extra_ids = {id(arr): idx for idx, arr in enumerate(extras)}
-        kv_positions = []
-        extra_positions: list[int | None] = [None] * len(extras)
-        extra_js: list[int | None] = [None] * len(extras)
-        template_bufs = []
-        template_positions = []
-        for j, leaf_idx in enumerate(dyn_kept):
-            leaf = dyn_leaves[leaf_idx]
-            pos = n_static + j
-            if id(leaf) in extra_ids:
-                idx = extra_ids[id(leaf)]
-                extra_positions[idx] = pos
-                extra_js[idx] = j
-            elif id(leaf) in kv_ids:
-                kv_positions.append((kv_ids[id(leaf)], pos))
-            else:
-                if not isinstance(leaf, _xc.ArrayImpl):
-                    return
-                template_positions.append(pos)
-                template_bufs.append(leaf)
-        if any(p is None for p in extra_positions) or len(kv_positions) != len(kv_list):
-            return
-        kv_positions.sort(key=lambda pair: pair[0])
-        kv_start = kv_positions[0][1]
-        if any(pos != kv_start + idx for idx, pos in kv_positions):
-            return
-        exp_specs = []
-        for arr, j in zip(extras, extra_js):
-            assert j is not None
-            if arr.sharding != dyn_shardings[j]:
-                return
-            exp_specs.append((arr.shape, arr.dtype, arr.weak_type, arr.sharding, dyn_layouts[j]))
-        fast_bufs = list(call_bufs)
-        for pos, buf in zip(template_positions, template_bufs):
-            fast_bufs[pos] = buf
-        self._packed_target_overlap_fast = (
-            id(forward_batch),
-            id(logits_metadata),
-            id(memory_pools),
-            tuple(exp_specs),
-            kv_pool,
-            len(kv_list),
-            new_kv[0].shape,
-            new_kv[0].sharding,
-            kv_start,
-            kv_start + len(kv_list),
-            tuple(extra_positions),
-            xla_exec,
-            out_handlers,
-            fast_bufs,
-            [None] * len(kv_list),
-        )
-
-    def call_packed_draft_step(
-        self,
-        forward_batch,
-        memory_pools,
-        logits_metadata,
-        previous_ranked,
-        packed_inputs,
-        page_copy_pairs=None,
-    ):
-        """Zero-flatten fast path for steady-state packed SSD Draft decode steps."""
-        has_copy = page_copy_pairs is not None
-        fast_key = (id(forward_batch), id(logits_metadata), has_copy)
-        fast = self._packed_draft_fast.get(fast_key)
+        """Zero-flatten fast path shared by packed SSD Target, Overlap, and Draft steps."""
+        fast_key = (tag, id(forward_batch), id(logits_metadata), len(extras))
+        fast = self._packed_fast.get(fast_key)
         if fast is not None:
             (
                 exp_pools_id,
@@ -561,11 +281,6 @@ class AotDispatcher:
                 none_kv,
             ) = fast
             kv_list = kv_pool.kv_buffer
-            extras = (
-                (previous_ranked, packed_inputs, page_copy_pairs)
-                if has_copy
-                else (previous_ranked, packed_inputs)
-            )
             if (
                 id(memory_pools) == exp_pools_id
                 and isinstance(kv_list, list)
@@ -574,72 +289,66 @@ class AotDispatcher:
                     kv_list[0].sharding is exp_kv_sharding or kv_list[0].sharding == exp_kv_sharding
                 )
                 and kv_list[0].shape == exp_kv_shape
-                and all(
-                    isinstance(arr, _xc.ArrayImpl)
-                    and arr.shape == spec[0]
-                    and arr.dtype == spec[1]
-                    and arr.weak_type == spec[2]
-                    and (arr.sharding is spec[3] or arr.sharding == spec[3])
-                    and (spec[4] is None or arr.format.layout == spec[4])
-                    for arr, spec in zip(extras, exp_specs)
-                )
             ):
-                self.last_call_missed = 0
-                fast_bufs[kv_start:kv_end] = kv_list
-                for pos, arr in zip(extra_positions, extras):
-                    fast_bufs[pos] = arr
-                try:
-                    results = xla_exec.execute_sharded(fast_bufs)
-                finally:
-                    fast_bufs[kv_start:kv_end] = none_kv
-                    for pos in extra_positions:
-                        fast_bufs[pos] = None
-                out_flat = results.consume_with_handlers(out_handlers)
-                return out_flat[0], out_flat[1:-1], out_flat[-1]
+                matched = True
+                for i in range(len(extras)):
+                    arr = extras[i]
+                    spec = exp_specs[i]
+                    if not (
+                        isinstance(arr, _xc.ArrayImpl)
+                        and arr.shape == spec[0]
+                        and arr.dtype == spec[1]
+                        and arr.weak_type == spec[2]
+                        and (arr.sharding is spec[3] or arr.sharding == spec[3])
+                        and (spec[4] is None or arr.format.layout == spec[4])
+                    ):
+                        matched = False
+                        break
+                if matched:
+                    self.last_call_missed = 0
+                    fast_bufs[kv_start:kv_end] = kv_list
+                    for i in range(len(extras)):
+                        fast_bufs[extra_positions[i]] = extras[i]
+                    try:
+                        results = xla_exec.execute_sharded(fast_bufs)
+                    finally:
+                        fast_bufs[kv_start:kv_end] = none_kv
+                        for pos in extra_positions:
+                            fast_bufs[pos] = None
+                    out_flat = results.consume_with_handlers(out_handlers)
+                    if has_trailing_out:
+                        return out_flat[0], out_flat[1:-1], out_flat[-1]
+                    return out_flat[0], out_flat[1:]
 
-        ranked, updates, next_decode = self(
-            forward_batch,
-            memory_pools,
-            logits_metadata,
-            previous_ranked,
-            packed_inputs,
-            page_copy_pairs,
-        )
-        self._try_capture_packed_draft_fast(
+        out = self(*dyn_args)
+        updates = out[1]
+        trailing = out[2] if has_trailing_out else None
+        self._try_capture_packed_fast(
             fast_key,
-            forward_batch,
             memory_pools,
-            logits_metadata,
-            previous_ranked,
-            packed_inputs,
-            page_copy_pairs,
+            dyn_args,
+            extras,
             updates,
-            next_decode,
+            has_trailing_out=has_trailing_out,
+            trailing=trailing,
         )
-        return ranked, updates, next_decode
+        return out
 
-    def _try_capture_packed_draft_fast(
+    def _try_capture_packed_fast(
         self,
         fast_key,
-        forward_batch,
         memory_pools,
-        logits_metadata,
-        previous_ranked,
-        packed_inputs,
-        page_copy_pairs,
+        dyn_args: tuple,
+        extras: tuple,
         updates,
-        next_decode,
+        *,
+        has_trailing_out: bool = False,
+        trailing=None,
     ) -> None:
-        has_copy = page_copy_pairs is not None
-        extras = (
-            (previous_ranked, packed_inputs, page_copy_pairs)
-            if has_copy
-            else (previous_ranked, packed_inputs)
-        )
         if (
             not self._enabled
-            or not isinstance(next_decode, _xc.ArrayImpl)
             or not all(isinstance(arr, _xc.ArrayImpl) for arr in extras)
+            or (has_trailing_out and not isinstance(trailing, _xc.ArrayImpl))
         ):
             return
         pools = getattr(memory_pools, "_pools", None)
@@ -659,14 +368,6 @@ class AotDispatcher:
             return
         if not isinstance(new_kv, list) or len(new_kv) != len(kv_list):
             return
-        dyn_args = (
-            forward_batch,
-            memory_pools,
-            logits_metadata,
-            previous_ranked,
-            packed_inputs,
-            page_copy_pairs,
-        )
         dyn_leaves, dyn_tree = jax.tree_util.tree_flatten(dyn_args)
         key = (
             dyn_tree,
@@ -695,15 +396,15 @@ class AotDispatcher:
             _accepted_shardings,
             _accepted_formats,
         ) = entry
-        if len(out_handlers) != 2 + len(kv_list):
+        expected_outs = (2 if has_trailing_out else 1) + len(kv_list)
+        if len(out_handlers) != expected_outs:
             return
         kv_ids = {id(b): idx for idx, b in enumerate(kv_list)}
         extra_ids = {id(arr): idx for idx, arr in enumerate(extras)}
         kv_positions = []
         extra_positions: list[int | None] = [None] * len(extras)
         extra_js: list[int | None] = [None] * len(extras)
-        template_bufs = []
-        template_positions = []
+        fast_bufs = list(call_bufs)
         for j, leaf_idx in enumerate(dyn_kept):
             leaf = dyn_leaves[leaf_idx]
             pos = n_static + j
@@ -716,8 +417,7 @@ class AotDispatcher:
             else:
                 if not isinstance(leaf, _xc.ArrayImpl):
                     return
-                template_positions.append(pos)
-                template_bufs.append(leaf)
+                fast_bufs[pos] = leaf
         if any(p is None for p in extra_positions) or len(kv_positions) != len(kv_list):
             return
         kv_positions.sort(key=lambda pair: pair[0])
@@ -730,10 +430,7 @@ class AotDispatcher:
             if arr.sharding != dyn_shardings[j]:
                 return
             exp_specs.append((arr.shape, arr.dtype, arr.weak_type, arr.sharding, dyn_layouts[j]))
-        fast_bufs = list(call_bufs)
-        for pos, buf in zip(template_positions, template_bufs):
-            fast_bufs[pos] = buf
-        self._packed_draft_fast[fast_key] = (
+        self._packed_fast[fast_key] = (
             id(memory_pools),
             tuple(exp_specs),
             kv_pool,
@@ -749,106 +446,74 @@ class AotDispatcher:
             [None] * len(kv_list),
         )
 
-    def _try_capture_packed_target_fast(
-        self, forward_batch, memory_pools, logits_metadata, packed_inputs, updates
-    ) -> None:
-        if not self._enabled or not isinstance(packed_inputs, _xc.ArrayImpl):
-            return
-        pools = getattr(memory_pools, "_pools", None)
-        if not isinstance(pools, dict) or len(pools) != 1 or "token_to_kv_pool" not in pools:
-            return
-        kv_pool = pools["token_to_kv_pool"]
-        kv_list = getattr(kv_pool, "kv_buffer", None)
-        if not isinstance(kv_list, list) or not kv_list:
-            return
-        if not isinstance(updates, dict) or set(updates.keys()) != {"token_to_kv_pool"}:
-            return
-        new_kv = updates["token_to_kv_pool"]
-        if not isinstance(new_kv, list) or len(new_kv) != len(kv_list):
-            return
-        dyn_args = (forward_batch, memory_pools, logits_metadata, packed_inputs)
-        dyn_leaves, dyn_tree = jax.tree_util.tree_flatten(dyn_args)
-        key = (
-            dyn_tree,
-            tuple(
-                (
-                    (a.shape, a.dtype, a.weak_type)
-                    if isinstance(a, jax.Array)
-                    else ((aval := jax.typeof(a)).shape, aval.dtype, aval.weak_type)
-                )
-                for a in dyn_leaves
-            ),
+    def call_packed_target(self, forward_batch, memory_pools, logits_metadata, packed_inputs):
+        """Zero-flatten fast path for steady-state packed SSD Target verify."""
+        return self._call_packed_fast(
+            "target",
+            forward_batch,
+            memory_pools,
+            logits_metadata,
+            (forward_batch, memory_pools, logits_metadata, packed_inputs),
+            (packed_inputs,),
         )
-        entry = self._cache.get(key)
-        if entry is None or entry is _FALLBACK:
-            return
-        (
-            xla_exec,
-            out_handlers,
-            _out_tree,
-            call_bufs,
-            n_static,
-            dyn_kept,
-            dyn_shardings,
-            dyn_layouts,
-            _dyn_copy,
-            _accepted_shardings,
-            _accepted_formats,
-        ) = entry
-        if len(out_handlers) != 1 + len(kv_list):
-            return
-        kv_ids = {id(b): idx for idx, b in enumerate(kv_list)}
-        kv_positions = []
-        packed_pos = None
-        packed_j = None
-        template_bufs = []
-        template_positions = []
-        for j, leaf_idx in enumerate(dyn_kept):
-            leaf = dyn_leaves[leaf_idx]
-            pos = n_static + j
-            if leaf is packed_inputs:
-                packed_pos = pos
-                packed_j = j
-            elif id(leaf) in kv_ids:
-                kv_positions.append((kv_ids[id(leaf)], pos))
-            else:
-                if not isinstance(leaf, _xc.ArrayImpl):
-                    return
-                template_positions.append(pos)
-                template_bufs.append(leaf)
-        if packed_pos is None or packed_j is None or len(kv_positions) != len(kv_list):
-            return
-        # Require KV buffers to appear in contiguous layer order.
-        kv_positions.sort(key=lambda pair: pair[0])
-        kv_start = kv_positions[0][1]
-        if any(pos != kv_start + idx for idx, pos in kv_positions):
-            return
-        if packed_inputs.sharding != dyn_shardings[packed_j]:
-            return
-        fast_bufs = list(call_bufs)
-        for pos, buf in zip(template_positions, template_bufs):
-            fast_bufs[pos] = buf
-        self._packed_target_fast = [
-            id(forward_batch),
-            id(logits_metadata),
-            id(memory_pools),
-            packed_inputs.shape,
-            packed_inputs.dtype,
-            packed_inputs.weak_type,
-            packed_inputs.sharding,
-            dyn_layouts[packed_j],
-            kv_pool,
-            len(kv_list),
-            new_kv[0].shape,
-            new_kv[0].sharding,
-            kv_start,
-            kv_start + len(kv_list),
-            packed_pos,
-            xla_exec,
-            out_handlers,
-            fast_bufs,
-            [None] * len(kv_list),
-        ]
+
+    def call_packed_target_overlap(
+        self,
+        forward_batch,
+        memory_pools,
+        logits_metadata,
+        packed_base,
+        prev_predictions,
+        branch_table,
+    ):
+        """Zero-flatten fast path for steady-state Overlap-1 SSD Target verify."""
+        return self._call_packed_fast(
+            "overlap",
+            forward_batch,
+            memory_pools,
+            logits_metadata,
+            (
+                forward_batch,
+                memory_pools,
+                logits_metadata,
+                packed_base,
+                prev_predictions,
+                branch_table,
+            ),
+            (packed_base, prev_predictions, branch_table),
+        )
+
+    def call_packed_draft_step(
+        self,
+        forward_batch,
+        memory_pools,
+        logits_metadata,
+        previous_ranked,
+        packed_inputs,
+        page_copy_pairs=None,
+    ):
+        """Zero-flatten fast path for steady-state packed SSD Draft decode steps."""
+        extras = (
+            (previous_ranked, packed_inputs, page_copy_pairs)
+            if page_copy_pairs is not None
+            else (previous_ranked, packed_inputs)
+        )
+        return self._call_packed_fast(
+            "draft",
+            forward_batch,
+            memory_pools,
+            logits_metadata,
+            (
+                forward_batch,
+                memory_pools,
+                logits_metadata,
+                previous_ranked,
+                packed_inputs,
+                page_copy_pairs,
+            ),
+            extras,
+            has_trailing_out=True,
+        )
 
     def _compile_and_first_call(self, key, dyn_args):
 
