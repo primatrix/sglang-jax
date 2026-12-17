@@ -860,7 +860,7 @@ def test_split_steps_drain_one_queued_step_before_reusing_kv(monkeypatch, outcom
         assert len(batches) == 3, "the fenced cohort may continue while its outcome is pending"
         with worker.condition:
             assert worker.requests["r"].active is old
-            assert worker.requests["r"].deferred_outcome is not None
+            assert worker.requests["r"].deferred_outcomes
         assert old.req_pool_idx is not None, "queued work still owns its KV"
         drain.set()
         with worker.condition:
@@ -2207,3 +2207,23 @@ def test_saguaro_bs_ge2_non_blocking_partial_fallback(monkeypatch):
     assert wait_called is False
     assert worker.stats["ssd_saguaro_fallbacks"] == 1
     assert worker.stats.get("ngram_candidates", 0) == 0
+
+
+def test_deferred_outcomes_queues_multiple_rounds_while_inflight():
+    worker = bare_worker()
+    state = worker.requests["r"]
+    state.inflight_cohorts = 1
+    # Target partial_fallback can emit round 0 and round 1 before Draft finishes its cohort.
+    worker.commit("r", 0, [101], accepted_length=0, recovery_token=101)
+    worker.commit("r", 1, [102], accepted_length=0, recovery_token=102)
+    assert len(state.deferred_outcomes) == 2
+    assert worker.stats.get("stale_outcomes", 0) == 0
+    assert state.round_id == 0
+    # Draining FIFO after cohort finishes advances cleanly to round 2 with both tokens committed.
+    state.inflight_cohorts = 0
+    queued = list(state.deferred_outcomes)
+    state.deferred_outcomes.clear()
+    for outcome in queued:
+        worker.commit("r", *outcome)
+    assert state.round_id == 2
+    assert state.active.stream.committed[-2:] == [101, 102]

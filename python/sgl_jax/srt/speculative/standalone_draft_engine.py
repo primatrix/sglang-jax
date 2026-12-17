@@ -847,31 +847,44 @@ class _DraftEngine:
             state = self.requests.get(request_key)
             if state is None:
                 return
-            if state.round_id != round_id:
+            expected_round = state.round_id + len(state.deferred_outcomes)
+            if expected_round != round_id:
                 self.stats["stale_outcomes"] += 1
                 return
             tokens = tuple(int(token) for token in tokens)
-            if accepted_length is not None and recovery_token is not None:
+            if (
+                not state.deferred_outcomes
+                and accepted_length is not None
+                and recovery_token is not None
+            ):
                 state.pending_outcome = (accepted_length, recovery_token)
             direct_branch = (
                 self.mode == "ssd"
                 and state.inflight_cohorts
+                and not state.deferred_outcomes
                 and not finished
                 and state.pending_outcome is not None
                 and state.pending_outcome in state.branches
             )
-            if self.mode == "ssd" and state.inflight_cohorts and not direct_branch:
+            if (
+                self.mode == "ssd"
+                and (state.inflight_cohorts or state.deferred_outcomes)
+                and not direct_branch
+            ):
                 # Do not clear branches or replace the active node while the
                 # producer still owns device futures from this request.
-                # The split-step wrapper flushes this record after collection.
-                state.deferred_outcome = (
-                    round_id,
-                    tokens,
-                    accepted_length,
-                    recovery_token,
-                    finished,
-                    next_candidate_count,
-                    tuple(next_plan_candidates) if next_plan_candidates is not None else None,
+                # Queue outcomes in FIFO order so multi-round partial fallbacks
+                # never drop round N+1 while round N is fenced.
+                state.deferred_outcomes.append(
+                    (
+                        round_id,
+                        tokens,
+                        accepted_length,
+                        recovery_token,
+                        finished,
+                        next_candidate_count,
+                        tuple(next_plan_candidates) if next_plan_candidates is not None else None,
+                    )
                 )
                 self.stats["outcomes_fenced"] += 1
                 if timing.enabled():
@@ -1189,9 +1202,9 @@ class _DraftEngine:
             with self.condition:
                 for state, request_key in tracked:
                     state.inflight_cohorts -= 1
-                    if state.inflight_cohorts == 0 and state.deferred_outcome is not None:
-                        deferred.append((state, request_key, state.deferred_outcome))
-                        state.deferred_outcome = None
+                    if state.inflight_cohorts == 0 and state.deferred_outcomes:
+                        while state.deferred_outcomes:
+                            deferred.append((state, request_key, state.deferred_outcomes.popleft()))
                     if state.inflight_cohorts == 0:
                         # Futures from the old logical round are fully
                         # collected; the normal ownership sweep can release

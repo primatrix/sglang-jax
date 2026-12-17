@@ -60,17 +60,7 @@ class DraftRequest:
     branches: dict[BranchKey, DraftNode] = field(default_factory=dict)
     window: tuple[int, ...] | None = None
     pending_outcome: BranchKey | None = None
-    deferred_outcome: (
-        tuple[
-            int,
-            tuple[int, ...],
-            int | None,
-            int | None,
-            bool,
-            int | None,
-        ]
-        | None
-    ) = None
+    deferred_outcomes: deque[tuple] = field(default_factory=deque)
     inflight_cohorts: int = 0
     retained_nodes: set[DraftNode] = field(default_factory=set)
     branch_accept_lengths: tuple[int, ...] | None = None
