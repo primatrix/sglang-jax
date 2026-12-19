@@ -1134,12 +1134,16 @@ class _DraftEngine:
         source_indices = []
         with self.condition:
             selected_nodes = {item[2] for item in selected}
+            has_branches = any(node is not state.active for _, state, node, *_ in selected)
             if any(
-                state.active not in selected_nodes
-                and not state.active.failed
-                and state.active.stream.ahead < self.draft_tokens
-                and len(state.active.stream.committed) + state.active.stream.ahead - 1
-                < self.draft.max_req_len
+                (has_branches and state.deferred_outcomes)
+                or (
+                    state.active not in selected_nodes
+                    and not state.active.failed
+                    and state.active.stream.ahead < self.draft_tokens
+                    and len(state.active.stream.committed) + state.active.stream.ahead - 1
+                    < self.draft.max_req_len
+                )
                 for state in self.requests.values()
             ):
                 self.stats["draft_active_priority_yields"] += 1
@@ -1149,7 +1153,7 @@ class _DraftEngine:
                 if (
                     not self.stopping
                     and self.requests.get(request_key) is state
-                    and (node in state.nodes() or node in state.retained_nodes)
+                    and node in state.nodes()
                     and end == position
                     and position == len(node.stream.committed) + node.stream.ahead
                     and node.stream.ahead + 1 < limit
@@ -1516,7 +1520,11 @@ class _DraftEngine:
                         if depth >= len(nodes):
                             continue
                         node = nodes[depth]
-                        limit = self._candidate_limit(state, node)
+                        limit = (
+                            self.draft_tokens
+                            if urgent_active
+                            else self._candidate_limit(state, node)
+                        )
                         if node.failed or node.stream.ahead >= limit:
                             continue
                         if len(selected) >= self.draft_batch_limit or budget == 0:
