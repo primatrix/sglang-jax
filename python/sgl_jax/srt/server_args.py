@@ -236,6 +236,7 @@ class ServerArgs:
     speculative_standalone_buffer_tokens: int = 32
     speculative_ssd_wait_ms: float = 0.0
     speculative_ssd_branch_accept_lengths: list[int] | None = None
+    speculative_ssd_draft_dp_size: int = 1
     speculative_num_steps: int = 4
     speculative_eagle_topk: int = 5
     speculative_num_draft_tokens: int = 4
@@ -1629,6 +1630,16 @@ class ServerArgs:
             help="Maximum queued standalone draft tokens per request.",
         )
         parser.add_argument(
+            "--speculative-ssd-draft-dp-size",
+            type=int,
+            default=ServerArgs.speculative_ssd_draft_dp_size,
+            help=(
+                "Number of independent data-parallel SSD Draft processes to shard "
+                "--speculative-draft-device-indexes across (e.g. 2 for two single-chip "
+                "TP2 Draft processes on 4 devices)."
+            ),
+        )
+        parser.add_argument(
             "--speculative-ssd-branch-accept-lengths",
             type=int,
             nargs="+",
@@ -2180,6 +2191,20 @@ class ServerArgs:
             )
         if not 0 <= self.speculative_ssd_wait_ms < float("inf"):
             raise ValueError("STANDALONE requires a finite non-negative SSD wait")
+        if self.speculative_ssd_draft_dp_size < 1:
+            raise ValueError("--speculative-ssd-draft-dp-size must be >= 1")
+        if self.speculative_ssd_draft_dp_size > 1:
+            if self.speculative_standalone_mode != "ssd":
+                raise ValueError("--speculative-ssd-draft-dp-size > 1 requires SSD mode")
+            if (
+                not self.speculative_draft_device_indexes
+                or len(self.speculative_draft_device_indexes) % self.speculative_ssd_draft_dp_size
+                != 0
+            ):
+                raise ValueError(
+                    "--speculative-draft-device-indexes length must be divisible by "
+                    "--speculative-ssd-draft-dp-size"
+                )
         lengths = self.speculative_ssd_branch_accept_lengths
         if lengths is not None:
             if self.speculative_standalone_mode != "ssd":

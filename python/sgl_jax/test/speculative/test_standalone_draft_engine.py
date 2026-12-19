@@ -2232,3 +2232,96 @@ def test_deferred_outcomes_queues_multiple_rounds_while_inflight():
         worker.commit("r", *outcome)
     assert state.round_id == 2
     assert state.active.stream.committed[-2:] == [101, 102]
+
+
+def test_sharded_draft_transport_dp2_routing_and_snapshot_merge():
+    import queue as q_mod
+
+    from sgl_jax.srt.speculative.standalone_protocol import (
+        CandidateMessage,
+        OpenRequest,
+        OutcomeBatchMessage,
+        OutcomeMessage,
+        PlanBatchRequest,
+        PlanRequest,
+        ReadyMessage,
+        SnapshotMessage,
+        SnapshotRequest,
+        StoppedMessage,
+    )
+    from sgl_jax.srt.speculative.standalone_transport import ShardedDraftTransport
+
+    class FakeShard:
+        def __init__(self):
+            self.sent = []
+            self.events = q_mod.Queue()
+            self.alive = True
+
+        def send(self, msg):
+            self.sent.append(msg)
+
+        def receive(self, timeout=None):
+            return self.events.get(timeout=timeout)
+
+        def is_alive(self):
+            return self.alive
+
+        def close(self):
+            self.alive = False
+            self.events.put(StoppedMessage())
+
+    s0, s1 = FakeShard(), FakeShard()
+    transport = ShardedDraftTransport(
+        SimpleNamespace(), {}, ["Qwen3ForCausalLM"], 32, shards=[s0, s1]
+    )
+    try:
+        # ReadyMessage is emitted only after both shards report ready.
+        s0.events.put(ReadyMessage("ssd", 100))
+        with pytest.raises(q_mod.Empty):
+            transport.receive(timeout=0.05)
+        s1.events.put(ReadyMessage("ssd", 101))
+        assert isinstance(transport.receive(timeout=2.0), ReadyMessage)
+
+        # OpenRequest balances evenly across shards.
+        keys = [RequestKey("c", f"r{i}", 1) for i in range(4)]
+        for k in keys:
+            transport.send(OpenRequest(k, (1, 2)))
+        assert [m.key for m in s0.sent] == [keys[0], keys[2]]
+        assert [m.key for m in s1.sent] == [keys[1], keys[3]]
+
+        # PlanBatchRequest and OutcomeBatchMessage partition by shard; finished frees load.
+        transport.send(PlanBatchRequest(tuple(PlanRequest(k, 0, (10, 11, 12)) for k in keys)))
+        assert isinstance(s0.sent[-1], PlanBatchRequest)
+        assert [r.key for r in s0.sent[-1].requests] == [keys[0], keys[2]]
+        assert [r.key for r in s1.sent[-1].requests] == [keys[1], keys[3]]
+
+        transport.send(
+            OutcomeBatchMessage(
+                (
+                    OutcomeMessage(keys[0], 0, (10,), 0, 10, True),
+                    OutcomeMessage(keys[1], 0, (10,), 0, 10, False),
+                )
+            )
+        )
+        assert isinstance(s0.sent[-1], OutcomeBatchMessage)
+        assert [o.key for o in s0.sent[-1].outcomes] == [keys[0]]
+        assert [o.key for o in s1.sent[-1].outcomes] == [keys[1]]
+        # Next open goes to shard 0 (load 1 < shard 1 load 2).
+        k4 = RequestKey("c", "r4", 1)
+        transport.send(OpenRequest(k4, (3, 4)))
+        assert s0.sent[-1] == OpenRequest(k4, (3, 4))
+
+        # CandidateMessage forwards immediately; SnapshotMessage merges across both shards.
+        cand = CandidateMessage(keys[1], 1, (5, 6, 7))
+        s1.events.put(cand)
+        assert transport.receive(timeout=2.0) == cand
+
+        transport.send(SnapshotRequest(7))
+        s0.events.put(SnapshotMessage(7, {"branch_ready_hits": 10, "draft_max_batch": 8}))
+        s1.events.put(SnapshotMessage(7, {"branch_ready_hits": 15, "draft_max_batch": 16}))
+        snap = transport.receive(timeout=2.0)
+        assert isinstance(snap, SnapshotMessage)
+        assert snap.values["branch_ready_hits"] == 25
+        assert snap.values["draft_max_batch"] == 16
+    finally:
+        transport.close()

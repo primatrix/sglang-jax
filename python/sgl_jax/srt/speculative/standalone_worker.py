@@ -54,6 +54,7 @@ from sgl_jax.srt.speculative.standalone_transport import (
     DraftProcessTransport,
     DraftTransport,
     SerialDraftTransport,
+    ShardedDraftTransport,
 )
 from sgl_jax.srt.speculative.standalone_verify import (
     can_use_packed_verify,
@@ -219,7 +220,12 @@ class StandaloneWorker:
         if architectures != ["Qwen3ForCausalLM"]:
             raise ValueError("STANDALONE currently supports Qwen3ForCausalLM")
         if transport is None:
-            transport_cls = SerialDraftTransport if self.mode == "serial" else DraftProcessTransport
+            if self.mode == "serial":
+                transport_cls = SerialDraftTransport
+            elif getattr(args, "speculative_ssd_draft_dp_size", 1) > 1:
+                transport_cls = ShardedDraftTransport
+            else:
+                transport_cls = DraftProcessTransport
             transport = transport_cls(
                 args,
                 tokenizer.get_vocab(),
