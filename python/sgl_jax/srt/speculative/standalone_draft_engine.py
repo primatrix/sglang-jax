@@ -1383,8 +1383,8 @@ class _DraftEngine:
         """
         active_reqs = max(1, len(self.requests))
         k = self.draft_tokens
-        effective_cap = min(self.draft_batch_limit, 8 if active_reqs <= 2 else 16)
-        if active_reqs == 1 and effective_cap >= 8 and 3 <= k <= 6:
+        effective_cap = min(self.draft_batch_limit, 8 if active_reqs == 1 else 16)
+        if active_reqs * 8 <= effective_cap and 3 <= k <= 6:
             if k == 3:
                 return {0: 3, 1: 2, 2: 2, 3: 1}
             budget = {pos: 1 for pos in range(k + 1)}
@@ -1450,7 +1450,25 @@ class _DraftEngine:
                 request_nodes = [
                     (key, state, state.schedulable_nodes()) for key, state in self.requests.items()
                 ]
-                for depth in range(max((len(nodes) for _, _, nodes in request_nodes), default=0)):
+                # Active-first repair priority: if any request's active path still
+                # needs neural candidates (< draft_tokens), Target is waiting (or
+                # about to wait) on it. Run ONLY urgent active nodes (depth=0)
+                # without mixing speculative branches + tail-page copies into the
+                # repair cohort.
+                urgent_active = any(
+                    not state.active.failed
+                    and not state.active.prefetched
+                    and state.active.stream.ahead < self.draft_tokens
+                    and len(state.active.stream.committed) + state.active.stream.ahead - 1
+                    < self.draft.max_req_len
+                    for state in self.requests.values()
+                )
+                max_depth = (
+                    1
+                    if urgent_active
+                    else max((len(nodes) for _, _, nodes in request_nodes), default=0)
+                )
+                for depth in range(max_depth):
                     for request_key, state, nodes in request_nodes:
                         if depth >= len(nodes):
                             continue
