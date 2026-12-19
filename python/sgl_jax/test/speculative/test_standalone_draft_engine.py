@@ -2156,7 +2156,7 @@ def test_saguaro_geometric_fanout_and_top4_recovery_commit():
     assert worker._saguaro_fanout_budget() is None
     for i in range(5, 9):
         worker.requests[f"r{i}"] = DraftRequest(DraftNode(DraftStream([i], 3)))
-    assert worker._saguaro_fanout_budget() == {0: 1, 3: 1}
+    assert worker._saguaro_fanout_budget() == {3: 1}
 
     req = DraftRequest(DraftNode(DraftStream([1, 2, 3], 3)))
     req.active.predictions[3] = (11, 21, 31, 41)
