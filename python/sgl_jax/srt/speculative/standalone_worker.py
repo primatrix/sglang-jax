@@ -809,8 +809,14 @@ class StandaloneWorker:
                     # Roofline-optimal ready-fraction gate: Target verify (12-20 ms)
                     # is 3-5x slower than a Draft TP2 repair (~3.8 ms), so skipping
                     # wait with empty rows only improves throughput when >= 75% of
-                    # active rows are already ready (e.g. 3/4 at BS=4, 6-7/8 at BS=8).
-                    if len(active_pairs) >= 2 and ready_count * 4 >= len(active_pairs) * 3:
+                    # active rows are ready (or >= 62.5% for BS >= 6, e.g. 5/8).
+                    n_active = len(active_pairs)
+                    enough_ready = (
+                        (ready_count * 8 >= n_active * 5)
+                        if n_active >= 6
+                        else (ready_count * 4 >= n_active * 3)
+                    )
+                    if n_active >= 2 and enough_ready:
                         partial_fallback = True
                         unready = [
                             (state, limit)

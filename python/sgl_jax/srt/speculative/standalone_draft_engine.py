@@ -1370,20 +1370,21 @@ class _DraftEngine:
             pending, misses, started = next_pending, next_misses, next_started
 
     def _saguaro_fanout_budget(self) -> dict[int, int] | None:
-        """Batch-size-aware Saguaro geometric fan-out scaled to draft_batch_limit.
+        """Batch-size-aware Saguaro geometric fan-out capped to keep Draft inside Target's window.
 
-        Draft TP2 runs up to bs=32 in ~5-6 ms (well inside Target TP4's 12-20 ms
-        window at BS=2/4/8), so fill the available Draft batch budget with
-        geometric recovery branches before trimming fan-out:
-        - active_reqs * 8 <= limit (3 <= K <= 6): 8 geometric branches/req
-          (e.g. K=3 -> {0:3,1:2,2:2,3:1}, BS=1/2/4 when limit=32).
-        - active_reqs * (K + 1) <= limit: all K+1 uniform branches/req (None).
-        - active_reqs * 2 <= limit: {0: 1, K: 1}.
+        On Draft TP2, bs=8 finishes in ~4.5 ms and bs=16 in ~7-8 ms, whereas bs=32
+        with 32 tail-page copies takes ~25-35 ms and stalls Target. Cap effective
+        Draft branch rows at <= 8 for BS <= 2 and <= 16 for BS >= 3:
+        - BS=1 (limit >= 8, 3 <= K <= 6): 8 geometric branches (e.g. {0:3,1:2,2:2,3:1}).
+        - BS=2 (limit >= 8): all K+1 uniform branches/req (8 rows at K=3).
+        - BS=3..4 (limit >= 16): all K+1 uniform branches/req (12-16 rows at K=3).
+        - BS=5..8 (limit >= 16): 2 branches/req ({0: 1, K: 1}, 10-16 rows).
         - otherwise: {K: 1}.
         """
         active_reqs = max(1, len(self.requests))
         k = self.draft_tokens
-        if active_reqs * 8 <= self.draft_batch_limit and 3 <= k <= 6:
+        effective_cap = min(self.draft_batch_limit, 8 if active_reqs <= 2 else 16)
+        if active_reqs == 1 and effective_cap >= 8 and 3 <= k <= 6:
             if k == 3:
                 return {0: 3, 1: 2, 2: 2, 3: 1}
             budget = {pos: 1 for pos in range(k + 1)}
@@ -1394,9 +1395,9 @@ class _DraftEngine:
                 extra -= 1
                 pos = (pos + 1) % k
             return budget
-        if active_reqs * (k + 1) <= self.draft_batch_limit:
+        if active_reqs * (k + 1) <= effective_cap:
             return None
-        if active_reqs * 2 <= self.draft_batch_limit:
+        if active_reqs * 2 <= effective_cap:
             return {0: 1, k: 1}
         return {k: 1}
 
