@@ -2138,21 +2138,22 @@ def test_verify_counts_active_candidate_readiness(monkeypatch):
 def test_saguaro_geometric_fanout_and_top4_recovery_commit():
     worker = bare_worker()
     worker.draft_tokens = 3
-    worker.draft_batch_limit = 16
+    worker.draft_batch_limit = 32
     assert worker._saguaro_fanout_budget() == {0: 3, 1: 2, 2: 2, 3: 1}
     worker.draft_tokens = 5
     assert worker._saguaro_fanout_budget() == {0: 2, 1: 2, 2: 1, 3: 1, 4: 1, 5: 1}
     worker.draft_tokens = 3
     worker.draft_batch_limit = 4
     assert worker._saguaro_fanout_budget() is None
-    worker.draft_batch_limit = 16
+    worker.draft_batch_limit = 32
     worker.requests["r2"] = DraftRequest(DraftNode(DraftStream([2], 3)))
+    assert worker._saguaro_fanout_budget() == {0: 3, 1: 2, 2: 2, 3: 1}
+    for i in range(3, 6):
+        worker.requests[f"r{i}"] = DraftRequest(DraftNode(DraftStream([i], 3)))
     assert worker._saguaro_fanout_budget() is None
-    worker.requests["r3"] = DraftRequest(DraftNode(DraftStream([3], 3)))
+    for i in range(6, 10):
+        worker.requests[f"r{i}"] = DraftRequest(DraftNode(DraftStream([i], 3)))
     assert worker._saguaro_fanout_budget() == {0: 1, 3: 1}
-    worker.requests["r4"] = DraftRequest(DraftNode(DraftStream([4], 3)))
-    worker.requests["r5"] = DraftRequest(DraftNode(DraftStream([5], 3)))
-    assert worker._saguaro_fanout_budget() == {3: 1}
 
     req = DraftRequest(DraftNode(DraftStream([1, 2, 3], 3)))
     req.active.predictions[3] = (11, 21, 31, 41)
@@ -2188,9 +2189,9 @@ def test_saguaro_geometric_fanout_and_top4_recovery_commit():
 
 
 def test_saguaro_bs_ge2_non_blocking_partial_fallback(monkeypatch):
-    worker, batch = small_ssd_batch(2, "ready")
-    # Make request 1 unready while request 0 already has its full neural window ready.
-    worker.requests["1"].candidates = ()
+    worker, batch = small_ssd_batch(4, "ready")
+    # 3 of 4 requests ready (75% >= threshold) -> non-blocking partial fallback without wait.
+    worker.requests["3"].candidates = ()
 
     wait_called = False
 

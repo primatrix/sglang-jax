@@ -798,21 +798,24 @@ class StandaloneWorker:
                             self.stats["ssd_active_not_ready_before_verify"] += 1
                 partial_fallback = False
                 if require_neural:
-                    if len(reqs) >= 2 and any(
-                        state is not None and limit > 0 and len(state.candidates) >= limit
+                    active_pairs = [
+                        (state, limit)
                         for state, limit in zip(states, limits, strict=True)
-                    ):
-                        # Saguaro batch-size-aware fallback: never stall a multi-request
-                        # batch waiting for a branch-missed request to repair.
-                        # If every unready row already has partial neural tokens in flight,
-                        # allow a 1 ms micro-wait for the final Draft step; otherwise
-                        # proceed immediately with empty candidates (width=1 anchor)
-                        # instead of ngram proposals to avoid miss->ngram feedback loops.
+                        if state is not None and limit > 0
+                    ]
+                    ready_count = sum(
+                        1 for state, limit in active_pairs if len(state.candidates) >= limit
+                    )
+                    # Roofline-optimal ready-fraction gate: Target verify (12-20 ms)
+                    # is 3-5x slower than a Draft TP2 repair (~3.8 ms), so skipping
+                    # wait with empty rows only improves throughput when >= 75% of
+                    # active rows are already ready (e.g. 3/4 at BS=4, 6-7/8 at BS=8).
+                    if len(active_pairs) >= 2 and ready_count * 4 >= len(active_pairs) * 3:
                         partial_fallback = True
                         unready = [
                             (state, limit)
-                            for state, limit in zip(states, limits, strict=True)
-                            if state is not None and limit > 0 and len(state.candidates) < limit
+                            for state, limit in active_pairs
+                            if len(state.candidates) < limit
                         ]
                         if unready:
                             if all(len(state.candidates) > 0 for state, _ in unready):
@@ -918,10 +921,9 @@ class StandaloneWorker:
                 if states[0] is not None:
                     win = states[0].overlap_window
                     win.append(1 if overlap_hit else 0)
-                    if not overlap_hit and len(win) >= 6 and (sum(win) / len(win)) < 0.78:
-                        # Below break-even hit rate, speculative Overlap-1 wastes
-                        # more TPU compute on misses than it hides on hits.
-                        states[0].overlap_cooldown = 8
+                    if not overlap_hit and len(win) >= 12 and (sum(win) / len(win)) < 0.70:
+                        # Only pause Overlap-1 when sustained hit rate drops below 70%.
+                        states[0].overlap_cooldown = 4
 
             if overlap_hit:
                 assert pending is not None

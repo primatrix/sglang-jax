@@ -1370,34 +1370,34 @@ class _DraftEngine:
             pending, misses, started = next_pending, next_misses, next_started
 
     def _saguaro_fanout_budget(self) -> dict[int, int] | None:
-        """Batch-size-aware Saguaro geometric fan-out targeting <= 8 Draft rows.
+        """Batch-size-aware Saguaro geometric fan-out scaled to draft_batch_limit.
 
-        - BS=1 (limit >= 8, 3 <= K <= 6): 8 total branches, starting with 1 per
-          accept position and allocating extra recovery slots geometrically from
-          position 0 (e.g. K=3 -> {0:3,1:2,2:2,3:1}, K=5 -> {0:2,1:2,2:1,3:1,4:1,5:1}).
-        - BS=2 (limit >= 2*(K+1)): all K+1 branches/req (None -> uniform 1 each).
-        - BS=3..4 (limit >= 8): 2 branches/req ({0: 1, K: 1}) = 6..8 rows.
-        - BS>=5: 1 all-accepted bonus branch/req ({K: 1}) to avoid 4*BS blowup.
+        Draft TP2 runs up to bs=32 in ~5-6 ms (well inside Target TP4's 12-20 ms
+        window at BS=2/4/8), so fill the available Draft batch budget with
+        geometric recovery branches before trimming fan-out:
+        - active_reqs * 8 <= limit (3 <= K <= 6): 8 geometric branches/req
+          (e.g. K=3 -> {0:3,1:2,2:2,3:1}, BS=1/2/4 when limit=32).
+        - active_reqs * (K + 1) <= limit: all K+1 uniform branches/req (None).
+        - active_reqs * 2 <= limit: {0: 1, K: 1}.
+        - otherwise: {K: 1}.
         """
-        active_reqs = len(self.requests)
+        active_reqs = max(1, len(self.requests))
         k = self.draft_tokens
-        if active_reqs <= 1:
-            if self.draft_batch_limit >= 8 and 3 <= k <= 6:
-                if k == 3:
-                    return {0: 3, 1: 2, 2: 2, 3: 1}
-                budget = {pos: 1 for pos in range(k + 1)}
-                extra = 8 - (k + 1)
-                pos = 0
-                while extra > 0:
-                    budget[pos] += 1
-                    extra -= 1
-                    pos = (pos + 1) % k
-                return budget
+        if active_reqs * 8 <= self.draft_batch_limit and 3 <= k <= 6:
+            if k == 3:
+                return {0: 3, 1: 2, 2: 2, 3: 1}
+            budget = {pos: 1 for pos in range(k + 1)}
+            extra = 8 - (k + 1)
+            pos = 0
+            while extra > 0:
+                budget[pos] += 1
+                extra -= 1
+                pos = (pos + 1) % k
+            return budget
+        if active_reqs * (k + 1) <= self.draft_batch_limit:
             return None
-        if active_reqs == 2:
-            return None if self.draft_batch_limit >= 2 * (k + 1) else {0: 1, k: 1}
-        if active_reqs <= 4:
-            return {0: 1, k: 1} if self.draft_batch_limit >= 8 else {k: 1}
+        if active_reqs * 2 <= self.draft_batch_limit:
+            return {0: 1, k: 1}
         return {k: 1}
 
     def _produce(self) -> None:
