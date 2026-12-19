@@ -325,6 +325,7 @@ class ShardedDraftTransport:
                     i * per_shard : (i + 1) * per_shard
                 ]
                 shard_args.speculative_ssd_draft_dp_size = 1
+                shard_args._ssd_dp_peers = dp_size
                 self._shards.append(
                     DraftProcessTransport(
                         shard_args,

@@ -372,6 +372,65 @@ def predict_fused_verify(worker, batch, logits_metadata, packed_inputs=None):
     return predictions, misses
 
 
+def prepare_overlap_branch_table_batch(
+    worker,
+    prev_candidates_list: list[list[int] | tuple[int, ...]],
+    branches_list: list[dict[tuple[int, int], tuple[int, ...]]],
+    draft_tokens: int,
+    slot_tables: list[np.ndarray],
+):
+    """Pack Round N candidates + Round N+1 multi-recovery branch & slot tables for 1+ reqs."""
+    width = draft_tokens + 1
+    max_branches = max(16, width)
+    slot_len = 2 * width - 1
+    cands_offset = width + 2 * max_branches
+    slot_offset = cands_offset + max_branches * draft_tokens
+    row_stride = slot_offset + slot_len
+    num_reqs = len(prev_candidates_list)
+    table = np.full(num_reqs * row_stride, -1, dtype=np.int32)
+    selected_per_req: list[dict[tuple[int, int], tuple[int, ...]]] = []
+    for r in range(num_reqs):
+        assert len(slot_tables[r]) == slot_len
+        base = r * row_stride
+        table[base : base + draft_tokens] = prev_candidates_list[r]
+        selected_branches: dict[tuple[int, int], tuple[int, ...]] = {}
+        slot_idx = 0
+        ordered = sorted(branches_list[r].items(), key=lambda kv: kv[0][0])
+        seen_acc: set[int] = set()
+        primary: list[tuple[tuple[int, int], tuple[int, ...]]] = []
+        extra: list[tuple[tuple[int, int], tuple[int, ...]]] = []
+        for (acc_len, recovery), cands in ordered:
+            if not (0 <= acc_len < width and len(cands) >= draft_tokens):
+                continue
+            if acc_len not in seen_acc:
+                seen_acc.add(acc_len)
+                primary.append(((acc_len, int(recovery)), cands))
+            else:
+                extra.append(((acc_len, int(recovery)), cands))
+        for (acc_len, recovery), cands in (*primary, *extra):
+            if slot_idx >= max_branches:
+                break
+            key = (acc_len, recovery)
+            if key in selected_branches:
+                continue
+            cands_t = tuple(int(t) for t in cands[:draft_tokens])
+            selected_branches[key] = cands_t
+            table[base + width + slot_idx] = acc_len
+            table[base + width + max_branches + slot_idx] = recovery
+            start = base + cands_offset + slot_idx * draft_tokens
+            table[start : start + draft_tokens] = cands_t
+            slot_idx += 1
+        table[base + slot_offset : base + slot_offset + slot_len] = slot_tables[r]
+        selected_per_req.append(selected_branches)
+    cache = getattr(worker, "_standalone_verify_metadata_cache", None)
+    if cache is None:
+        cache = worker._standalone_verify_metadata_cache = VerifyMetadataCache()
+    table_dev = cache.upload(
+        table, cache._data_sharding(worker.mesh), f"overlap_branch_table_b{num_reqs}", owned=True
+    )
+    return table_dev, selected_per_req
+
+
 def prepare_overlap_branch_table(
     worker,
     prev_candidates: list[int] | tuple[int, ...],
@@ -380,52 +439,10 @@ def prepare_overlap_branch_table(
     slot_table: np.ndarray,
 ):
     """Pack Round N candidates + Round N+1 multi-recovery branch & physical slot table."""
-    width = draft_tokens + 1
-    max_branches = max(8, width)
-    slot_len = 2 * width - 1
-    assert len(slot_table) == slot_len
-    cands_offset = width + 2 * max_branches
-    slot_offset = cands_offset + max_branches * draft_tokens
-    total = slot_offset + slot_len
-    table = np.full(total, -1, dtype=np.int32)
-    table[:draft_tokens] = prev_candidates
-    selected_branches: dict[tuple[int, int], tuple[int, ...]] = {}
-    slot_idx = 0
-    # Guarantee at least one entry per acc_len first, then fill remaining slots
-    # with Saguaro Top-3/Top-4 recovery branches up to max_branches.
-    ordered = sorted(branches.items(), key=lambda kv: kv[0][0])
-    seen_acc: set[int] = set()
-    primary: list[tuple[tuple[int, int], tuple[int, ...]]] = []
-    extra: list[tuple[tuple[int, int], tuple[int, ...]]] = []
-    for (acc_len, recovery), cands in ordered:
-        if not (0 <= acc_len < width and len(cands) >= draft_tokens):
-            continue
-        if acc_len not in seen_acc:
-            seen_acc.add(acc_len)
-            primary.append(((acc_len, int(recovery)), cands))
-        else:
-            extra.append(((acc_len, int(recovery)), cands))
-    for (acc_len, recovery), cands in (*primary, *extra):
-        if slot_idx >= max_branches:
-            break
-        key = (acc_len, recovery)
-        if key in selected_branches:
-            continue
-        cands_t = tuple(int(t) for t in cands[:draft_tokens])
-        selected_branches[key] = cands_t
-        table[width + slot_idx] = acc_len
-        table[width + max_branches + slot_idx] = recovery
-        start = cands_offset + slot_idx * draft_tokens
-        table[start : start + draft_tokens] = cands_t
-        slot_idx += 1
-    table[slot_offset : slot_offset + slot_len] = slot_table
-    cache = getattr(worker, "_standalone_verify_metadata_cache", None)
-    if cache is None:
-        cache = worker._standalone_verify_metadata_cache = VerifyMetadataCache()
-    table_dev = cache.upload(
-        table, cache._data_sharding(worker.mesh), "overlap_branch_table", owned=True
+    table_dev, selected_per_req = prepare_overlap_branch_table_batch(
+        worker, [prev_candidates], [branches], draft_tokens, [slot_table]
     )
-    return table_dev, selected_branches
+    return table_dev, selected_per_req[0]
 
 
 def predict_fused_verify_overlap(
@@ -437,6 +454,7 @@ def predict_fused_verify_overlap(
     branch_table,
     *,
     width: int,
+    num_reqs: int = 1,
 ):
     """Submit a speculative Overlap-1 Target verify step while Round N is in flight."""
     from sgl_jax.srt.speculative.draft_extend_fused import (
@@ -447,12 +465,13 @@ def predict_fused_verify_overlap(
     steps = getattr(worker, "_ssd_target_overlap_steps", None)
     if steps is None:
         steps = worker._ssd_target_overlap_steps = {}
-    step = steps.get(width)
+    step_key = (width, num_reqs)
+    step = steps.get(step_key)
     if step is None:
-        step = steps[width] = _AotStep(
+        step = steps[step_key] = _AotStep(
             _build_standalone_target_overlap_step(width),
             worker,
-            f"ssd-target-overlap-w{width}",
+            f"ssd-target-overlap-w{width}-b{num_reqs}",
         )
     with jax.set_mesh(worker.mesh), timing.span("target.overlap_jit_dispatch"):
         if hasattr(step.dispatcher, "call_packed_target_overlap"):

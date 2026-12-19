@@ -983,31 +983,50 @@ def _resolve_ssd_overlap_packed(
     else:
         p_base, p_prev, p_table = packed_base, prev_predictions, branch_table
 
-    max_branches = max(8, width)
-    prev_cands = p_table[:k]
-    prev_preds = p_prev[:width]
-    matches = prev_cands == prev_preds[:k]
-    acc_len = jnp.sum(jnp.cumprod(matches.astype(jnp.int32)))
-    actual_recovery = prev_preds[acc_len]
-
-    b_accs = p_table[width : width + max_branches]
-    b_recs = p_table[width + max_branches : width + 2 * max_branches]
-    b_match = (b_accs == acc_len) & (b_recs >= 0) & (b_recs == actual_recovery)
-    hit = jnp.any(b_match)
-    hit_idx = jnp.argmax(b_match.astype(jnp.int32))
+    max_branches = max(16, width)
+    slot_len = 2 * width - 1
     cands_offset = width + 2 * max_branches
-    selected_cands = jax.lax.dynamic_slice(p_table, (cands_offset + hit_idx * k,), (k,))
-    next_tokens = jnp.concatenate([actual_recovery[None], selected_cands], axis=0)
-
     slot_offset = cands_offset + max_branches * k
-    shifted_slots = jax.lax.dynamic_slice(p_table, (slot_offset + acc_len,), (width,))
-    masked_slots = jnp.where(hit, shifted_slots, jnp.int32(-1))
+    row_stride = slot_offset + slot_len
+    num_reqs = p_table.shape[0] // row_stride
 
-    patched = p_base.at[0:width].set(next_tokens)
-    patched = patched.at[n : n + width].set(p_base[n : n + width] + acc_len)
-    patched = patched.at[2 * n : 2 * n + width].set(masked_slots)
-    patched = patched.at[3 * n].set(p_base[3 * n] + acc_len)
-    patched = patched.at[3 * n + 2 * bs].set(p_base[3 * n + 2 * bs] + acc_len)
+    acc_lens = []
+    next_tokens_list = []
+    shifted_slots_list = []
+    hits = []
+    for r in range(num_reqs):
+        r_tbl = p_table[r * row_stride : (r + 1) * row_stride]
+        prev_cands = r_tbl[:k]
+        prev_preds = p_prev[r * width : (r + 1) * width]
+        matches = prev_cands == prev_preds[:k]
+        acc_len = jnp.sum(jnp.cumprod(matches.astype(jnp.int32)))
+        actual_recovery = prev_preds[acc_len]
+
+        b_accs = r_tbl[width : width + max_branches]
+        b_recs = r_tbl[width + max_branches : width + 2 * max_branches]
+        b_match = (b_accs == acc_len) & (b_recs >= 0) & (b_recs == actual_recovery)
+        hit_r = jnp.any(b_match)
+        hit_idx = jnp.argmax(b_match.astype(jnp.int32))
+        selected_cands = jax.lax.dynamic_slice(r_tbl, (cands_offset + hit_idx * k,), (k,))
+        next_tokens = jnp.concatenate([actual_recovery[None], selected_cands], axis=0)
+        shifted_slots = jax.lax.dynamic_slice(r_tbl, (slot_offset + acc_len,), (width,))
+        acc_lens.append(acc_len)
+        next_tokens_list.append(next_tokens)
+        shifted_slots_list.append(shifted_slots)
+        hits.append(hit_r)
+
+    all_hit = hits[0] if num_reqs == 1 else jnp.all(jnp.stack(hits))
+    patched = p_base
+    for r in range(num_reqs):
+        r_off = r * width
+        masked_slots = jnp.where(all_hit, shifted_slots_list[r], jnp.int32(-1))
+        patched = patched.at[r_off : r_off + width].set(next_tokens_list[r])
+        patched = patched.at[n + r_off : n + r_off + width].set(
+            p_base[n + r_off : n + r_off + width] + acc_lens[r]
+        )
+        patched = patched.at[2 * n + r_off : 2 * n + r_off + width].set(masked_slots)
+        patched = patched.at[3 * n + r].set(p_base[3 * n + r] + acc_lens[r])
+        patched = patched.at[3 * n + 2 * bs + r].set(p_base[3 * n + 2 * bs + r] + acc_lens[r])
 
     if mesh is not None and not mesh.empty:
         patched = jax.sharding.reshard(patched, orig_sharding)

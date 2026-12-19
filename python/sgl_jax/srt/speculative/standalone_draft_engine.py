@@ -275,7 +275,7 @@ def _gather_draft_ranked(ranked, source_rows):
     return jnp.where(source_rows[:, None] >= 0, selected, 0)
 
 
-_DRAFT_TOPK = 4
+_DRAFT_TOPK = 6
 
 
 @partial(jax.profiler.annotate_function, name="standalone/draft/precompile_compaction")
@@ -544,6 +544,7 @@ class _DraftEngine:
     ) -> None:
         self.capacity = args.speculative_standalone_buffer_tokens
         self.draft_tokens = args.speculative_num_draft_tokens - 1
+        self.dp_peers = max(1, int(getattr(args, "_ssd_dp_peers", 1)))
         lengths = args.speculative_ssd_branch_accept_lengths
         self.branch_accept_lengths = tuple(
             range(self.draft_tokens + 1) if lengths is None else lengths
@@ -1427,13 +1428,20 @@ class _DraftEngine:
         """
         active_reqs = max(1, len(self.requests))
         k = self.draft_tokens
-        effective_cap = min(self.draft_batch_limit, 8 if active_reqs == 1 else 16)
+        dp_peers = int(getattr(self, "dp_peers", 1))
+        effective_cap = min(self.draft_batch_limit, 16 if (dp_peers >= 2 or active_reqs > 1) else 8)
+        if active_reqs == 1 and dp_peers >= 2 and effective_cap >= 16 and k in (3, 4):
+            # Under DP2, 1 req/shard corresponds to Target BS=2 (10.5 ms window),
+            # where bs=16 (~8.0 ms) fits cleanly and lifts per-req b_hit to ~92.9%
+            # (joint BS=2 hit rate ~86.3%, enabling BS=2 Overlap-1).
+            if k == 3:
+                return {0: 5, 1: 4, 2: 4, 3: 3}
+            return {0: 4, 1: 3, 2: 3, 3: 3, 4: 3}
         if active_reqs * 8 <= effective_cap and 3 <= k <= 6:
             if k == 3:
-                # 8 branches fit in bs=8 (~4.5 ms << 7.85 ms Target window) for BS=1
-                # and bs=16 (~8.5 ms < 10.5 ms) for BS=2; giving acc=3 (48% mass)
-                # a Top-2 bonus branch boosts hit rate without exceeding bs=8.
                 return {0: 2, 1: 2, 2: 2, 3: 2}
+            if k == 4:
+                return {0: 2, 1: 2, 2: 1, 3: 1, 4: 2}
             budget = {pos: 1 for pos in range(k + 1)}
             extra = 8 - (k + 1)
             pos = 0
@@ -1442,6 +1450,10 @@ class _DraftEngine:
                 extra -= 1
                 pos = (pos + 1) % k
             return budget
+        if active_reqs >= 2 and active_reqs * 4 <= effective_cap and k in (3, 4):
+            # At 2..4 reqs/shard (e.g. BS=8 under DP2), swap low-probability acc=2
+            # for a high-probability Top-2 all-accepted bonus branch.
+            return {0: 1, 1: 1, k: 2}
         if active_reqs * (k + 1) <= effective_cap:
             return None
         if active_reqs * 2 <= effective_cap:

@@ -1384,3 +1384,69 @@ def test_standalone_worker_overlap_hit_miss_and_page_boundary():
         assert alloc.available_size() == free_before - page_size
     finally:
         worker.close()
+
+
+def test_bs2_overlap_packed_resolution_both_hit_and_partial_miss():
+    import jax.numpy as jnp
+
+    from sgl_jax.srt.speculative.draft_extend_fused import _resolve_ssd_overlap_packed
+    from sgl_jax.srt.speculative.standalone_verify import (
+        prepare_overlap_branch_table_batch,
+    )
+
+    width = 4
+    k = width - 1
+    n = 8
+    bs = 2
+    worker = SimpleNamespace(
+        mesh=jax.sharding.Mesh(np.array(jax.devices()[:1]).reshape(1, 1), ("data", "tensor"))
+    )
+
+    row0_branches = {
+        (0, 101): (11, 12, 13),
+        (2, 202): (21, 22, 23),
+        (3, 303): (31, 32, 33),
+    }
+    row1_branches = {
+        (0, 404): (41, 42, 43),
+        (1, 505): (51, 52, 53),
+        (3, 606): (61, 62, 63),
+    }
+    slot0 = np.arange(100, 100 + 2 * width - 1, dtype=np.int32)
+    slot1 = np.arange(200, 200 + 2 * width - 1, dtype=np.int32)
+    table_dev, selected = prepare_overlap_branch_table_batch(
+        worker,
+        [[1, 2, 3], [4, 5, 6]],
+        [row0_branches, row1_branches],
+        k,
+        [slot0, slot1],
+    )
+    assert len(selected) == 2
+    assert (2, 202) in selected[0] and (1, 505) in selected[1]
+
+    # Packed base layout: [input_ids(n), positions(n), out_cache_loc(n), seq_lens(bs), req_pool(bs), extend_prefix(bs), extend_seq(bs)]
+    base = np.zeros(3 * n + 4 * bs, dtype=np.int32)
+    base[n : n + width] = np.arange(10, 10 + width, dtype=np.int32)
+    base[n + width : n + 2 * width] = np.arange(20, 20 + width, dtype=np.int32)
+    base[2 * n : 3 * n] = 77
+    base[3 * n : 3 * n + bs] = [14, 24]  # seq_lens
+    base[3 * n + 2 * bs : 3 * n + 3 * bs] = [10, 20]  # extend_prefix_lens
+    packed_base = jnp.asarray(base)
+
+    # Case 1: Both rows hit (row 0 hits (2, 202), row 1 hits (1, 505)).
+    prev_out = jnp.array([1, 2, 202, 999, 4, 505, 999, 999], dtype=jnp.int32)
+    patched = np.asarray(
+        _resolve_ssd_overlap_packed(packed_base, prev_out, table_dev, n=n, bs=bs, width=width)
+    )
+    assert patched[: 2 * width].tolist() == [202, 21, 22, 23, 505, 51, 52, 53]
+    assert patched[n : n + 2 * width].tolist() == [12, 13, 14, 15, 21, 22, 23, 24]
+    assert patched[2 * n : 2 * n + 2 * width].tolist() == [102, 103, 104, 105, 201, 202, 203, 204]
+    assert patched[3 * n : 3 * n + bs].tolist() == [16, 25]
+    assert patched[3 * n + 2 * bs : 3 * n + 3 * bs].tolist() == [12, 21]
+
+    # Case 2: Row 0 hits (2, 202) but row 1 misses (1, 999) -> ALL rows masked to -1!
+    prev_out_miss = jnp.array([1, 2, 202, 999, 4, 999, 999, 999], dtype=jnp.int32)
+    patched_miss = np.asarray(
+        _resolve_ssd_overlap_packed(packed_base, prev_out_miss, table_dev, n=n, bs=bs, width=width)
+    )
+    assert patched_miss[2 * n : 2 * n + 2 * width].tolist() == [-1] * (2 * width)

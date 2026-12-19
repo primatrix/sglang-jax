@@ -2153,10 +2153,19 @@ def test_saguaro_geometric_fanout_and_top4_recovery_commit():
     assert worker._saguaro_fanout_budget() == {0: 2, 1: 2, 2: 2, 3: 2}
     for i in range(3, 5):
         worker.requests[f"r{i}"] = DraftRequest(DraftNode(DraftStream([i], 3)))
-    assert worker._saguaro_fanout_budget() is None
+    assert worker._saguaro_fanout_budget() == {0: 1, 1: 1, 3: 2}
     for i in range(5, 9):
         worker.requests[f"r{i}"] = DraftRequest(DraftNode(DraftStream([i], 3)))
     assert worker._saguaro_fanout_budget() == {0: 1, 3: 1}
+
+    # Under DP2, 1 req/shard (Target BS=2) expands to 16 branches for K=3 and K=4.
+    dp2_worker = bare_worker()
+    dp2_worker.dp_peers = 2
+    dp2_worker.draft_batch_limit = 32
+    dp2_worker.draft_tokens = 3
+    assert dp2_worker._saguaro_fanout_budget() == {0: 5, 1: 4, 2: 4, 3: 3}
+    dp2_worker.draft_tokens = 4
+    assert dp2_worker._saguaro_fanout_budget() == {0: 4, 1: 3, 2: 3, 3: 3, 4: 3}
 
     req = DraftRequest(DraftNode(DraftStream([1, 2, 3], 3)))
     req.active.predictions[3] = (11, 21, 31, 41)

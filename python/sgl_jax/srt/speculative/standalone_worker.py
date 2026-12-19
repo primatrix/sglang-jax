@@ -61,6 +61,7 @@ from sgl_jax.srt.speculative.standalone_verify import (
     predict_fused_verify,
     predict_fused_verify_overlap,
     prepare_overlap_branch_table,
+    prepare_overlap_branch_table_batch,
 )
 
 if TYPE_CHECKING:
@@ -160,6 +161,11 @@ class _PendingOverlap:
     base_slot: int
     slot_table: np.ndarray
     extra_page_base: int | None = None
+    # For BS=2 Overlap-1: per-row (rid, round_id, prev_start, row, selected_branches, slot_table).
+    batch_rows: (
+        tuple[tuple[str, int, int, int, dict[tuple[int, int], tuple[int, ...]], np.ndarray], ...]
+        | None
+    ) = None
 
 
 def _extract_overlap_branches(
@@ -693,7 +699,7 @@ class StandaloneWorker:
             prepared, _, logits_metadata, packed_base = direct_base
 
             deadline = time.perf_counter() + wait_budget_s
-            max_branches = max(8, width)
+            max_branches = max(16, width)
             extracted: dict[tuple[int, int], tuple[int, ...]] = {}
             all_acc_ready_at: float | None = None
             with self.condition:
@@ -763,6 +769,184 @@ class StandaloneWorker:
             base_slot=base_slot,
             slot_table=slot_table,
             extra_page_base=extra_page_base,
+        )
+        self.stats["ssd_overlap_launches"] += 1
+
+    def _maybe_launch_overlap_batch(
+        self,
+        reqs: Sequence[Req],
+        states: Sequence[_TargetRequest | None],
+        prev_candidates_list: Sequence[Sequence[int]],
+        prev_starts: np.ndarray,
+        rows: np.ndarray,
+        widths: np.ndarray,
+        prev_ids: Any,
+        *,
+        wait_budget_s: float = 0.0095,
+    ) -> None:
+        """Speculatively enqueue Round N+1 for BS=2 while Round N executes on TPU."""
+        num_reqs = len(reqs)
+        width = self.draft_tokens + 1
+        if (
+            num_reqs != 2
+            or not getattr(self, "enable_target_overlap", False)
+            or getattr(self, "_pending_overlap", None) is not None
+            or _predict is not _DEFAULT_PREDICT
+            or not can_use_packed_verify(self.target)
+            or any(int(w) != width for w in widths)
+            or any(st is None for st in states)
+        ):
+            return
+        st_list: list[_TargetRequest] = [st for st in states if st is not None]
+        if any(st.overlap_cooldown > 0 for st in st_list):
+            for st in st_list:
+                if st.overlap_cooldown > 0:
+                    st.overlap_cooldown -= 1
+            self.stats["ssd_overlap_paused"] += 1
+            return
+        pool, allocator = self.target.get_memory_pool()
+        page_size = allocator.page_size
+        if page_size <= 1:
+            return
+        cache = getattr(self.target, "_standalone_verify_metadata_cache", None)
+        if cache is None:
+            return
+        max_req_len = getattr(self.target, "max_req_len", None)
+        slot_len = 2 * width - 1
+        req_to_token = pool.req_to_token
+        slot_tables: list[np.ndarray] = []
+        expected_rounds: list[int] = []
+        for r in range(num_reqs):
+            req = reqs[r]
+            st = st_list[r]
+            s_prev = int(prev_starts[r])
+            row = int(rows[r])
+            if req.sampling_params.max_new_tokens - len(req.output_ids) < 2 * width:
+                return
+            if (
+                max_req_len is not None
+                and getattr(req, "seqlen", s_prev) + 2 * width >= max_req_len
+            ):
+                return
+            round_n_last_pos = s_prev + width - 2
+            max_next_pos = s_prev + 2 * width - 2
+            # Keep BS=2 Overlap-1 strictly intra-page (covers ~94% of steps with zero page swap).
+            if max_next_pos // page_size != round_n_last_pos // page_size:
+                return
+            stbl = np.empty(slot_len, dtype=np.int32)
+            base_slot_last = int(req_to_token[row, round_n_last_pos])
+            for idx in range(slot_len):
+                pos = s_prev + idx
+                if pos <= round_n_last_pos:
+                    stbl[idx] = int(req_to_token[row, pos])
+                else:
+                    stbl[idx] = base_slot_last + (pos - round_n_last_pos)
+            slot_tables.append(stbl)
+            expected_rounds.append(st.round_id)
+
+        _, target_bs_buckets, _ = self.target.get_precompile_paddings()
+        bs_bucket = next((b for b in target_bs_buckets if b >= num_reqs), target_bs_buckets[-1])
+        target_verify_tokens = min(self.verify_buckets[-1], bs_bucket * width)
+        pinned_bucket = next(
+            (b for b in self.verify_buckets if b >= target_verify_tokens), self.verify_buckets[-1]
+        )
+        direct_base = cache.prepare_packed_target_direct(
+            self.target,
+            np.asarray(rows, dtype=np.int32),
+            np.asarray(prev_starts, dtype=np.int32),
+            np.full(num_reqs, width, dtype=np.int32),
+            [[0] * width for _ in range(num_reqs)],
+            np.concatenate([stbl[:width] for stbl in slot_tables]),
+            [pinned_bucket],
+        )
+        if direct_base is None:
+            return
+        prepared, _, logits_metadata, packed_base = direct_base
+
+        deadline = time.perf_counter() + wait_budget_s
+        max_branches = max(16, width)
+        extracted_list: list[dict[tuple[int, int], tuple[int, ...]]] = [{} for _ in range(num_reqs)]
+        all_acc_ready_at: float | None = None
+        with self.condition:
+            while True:
+                for r in range(num_reqs):
+                    if (
+                        self.stopping
+                        or self.requests.get(reqs[r].rid) is not st_list[r]
+                        or st_list[r].round_id != expected_rounds[r]
+                        or st_list[r].failed
+                    ):
+                        return
+                    extracted_list[r] = _extract_overlap_branches(
+                        st_list[r].branch_candidates, prev_candidates_list[r], self.draft_tokens
+                    )
+                all_covered = all(len({acc for acc, _ in ext}) >= width for ext in extracted_list)
+                if all_covered and all(len(ext) >= max_branches for ext in extracted_list):
+                    break
+                if all_covered:
+                    now = time.perf_counter()
+                    if all_acc_ready_at is None:
+                        all_acc_ready_at = now
+                    elif now - all_acc_ready_at >= 0.0003:
+                        break
+                if hasattr(prev_ids, "is_ready") and prev_ids.is_ready():
+                    return
+                left = deadline - time.perf_counter()
+                if left <= 0:
+                    break
+                self.condition.wait(timeout=min(left, 0.0003))
+
+        if not all(len({acc for acc, _ in ext}) >= width for ext in extracted_list):
+            return
+        if hasattr(prev_ids, "is_ready") and prev_ids.is_ready():
+            return
+
+        table_dev, selected_per_req = prepare_overlap_branch_table_batch(
+            self.target,
+            [list(c) for c in prev_candidates_list],
+            extracted_list,
+            self.draft_tokens,
+            slot_tables,
+        )
+        if not all(len({acc for acc, _ in sel}) >= width for sel in selected_per_req):
+            return
+        next_bid = acc_global_bid()
+        next_ids, next_misses = predict_fused_verify_overlap(
+            self.target,
+            prepared,
+            logits_metadata,
+            packed_base,
+            prev_ids,
+            table_dev,
+            width=width,
+            num_reqs=num_reqs,
+        )
+        batch_rows = tuple(
+            (
+                reqs[r].rid,
+                expected_rounds[r] + 1,
+                int(prev_starts[r]),
+                int(rows[r]),
+                selected_per_req[r],
+                slot_tables[r],
+            )
+            for r in range(num_reqs)
+        )
+        self._pending_overlap = _PendingOverlap(
+            rid=reqs[0].rid,
+            round_id=expected_rounds[0] + 1,
+            prev_start=int(prev_starts[0]),
+            width=width,
+            draft_tokens=self.draft_tokens,
+            selected_branches=selected_per_req[0],
+            ids=next_ids,
+            misses=next_misses,
+            bid=next_bid,
+            row=int(rows[0]),
+            base_slot=int(slot_tables[0][0]),
+            slot_table=slot_tables[0],
+            extra_page_base=None,
+            batch_rows=batch_rows,
         )
         self.stats["ssd_overlap_launches"] += 1
 
@@ -918,6 +1102,7 @@ class StandaloneWorker:
             if on_submitted is not None:
                 on_submitted()
 
+        prep_t0 = time.perf_counter()
         with (
             jax.profiler.TraceAnnotation("standalone/ssd/target/prepare_verify"),
             timing.span("target.prepare_verify", rows=timing_rows),
@@ -930,8 +1115,34 @@ class StandaloneWorker:
             self._pending_overlap = None
             overlap_hit = False
             acc_prev = -1
+            acc_prevs: list[int] = []
             if pending is not None:
-                if (
+                if pending.batch_rows is not None:
+                    if len(reqs) == len(pending.batch_rows) and all(
+                        int(w) == pending.width for w in widths
+                    ):
+                        matched_all = True
+                        for r, (p_rid, p_round, p_start, p_row, p_sel, _p_stbl) in enumerate(
+                            pending.batch_rows
+                        ):
+                            st_r = states[r]
+                            if (
+                                reqs[r].rid != p_rid
+                                or st_r is None
+                                or st_r.round_id != p_round
+                                or int(rows[r]) != p_row
+                            ):
+                                matched_all = False
+                                break
+                            acc_r = int(starts[r]) - 1 - p_start
+                            key_r = (acc_r, int(info.input_ids[r]))
+                            if key_r not in p_sel or tuple(candidates[r]) != p_sel[key_r]:
+                                matched_all = False
+                                break
+                            acc_prevs.append(acc_r)
+                        if matched_all:
+                            overlap_hit = True
+                elif (
                     len(reqs) == 1
                     and reqs[0].rid == pending.rid
                     and states[0] is not None
@@ -962,21 +1173,32 @@ class StandaloneWorker:
             if overlap_hit:
                 assert pending is not None
                 _send_plans()
-                row0 = int(rows[0])
-                s_cur = int(starts[0])
-                used_slots = pending.slot_table[acc_prev : acc_prev + pending.width]
-                actual_anchor = int(pool.req_to_token[row0, s_cur - 1])
-                extra_consumed = False
-                if pending.extra_page_base is not None:
-                    extra_page_id = pending.extra_page_base // allocator.page_size
-                    if any(int(sl) // allocator.page_size == extra_page_id for sl in used_slots):
-                        extra_consumed = True
-                        if actual_anchor != int(used_slots[0]):
-                            allocator.free(np.array([actual_anchor], dtype=np.int32))
-                            pool.write((row0, slice(s_cur - 1, s_cur)), used_slots[:1])
-                pool.write((row0, slice(s_cur, s_cur + pending.width - 1)), used_slots[1:])
-                if pending.extra_page_base is not None and not extra_consumed:
-                    allocator.free(np.array([pending.extra_page_base], dtype=np.int32))
+                if pending.batch_rows is not None:
+                    for r, (_p_rid, _p_round, _p_start, p_row, _p_sel, p_stbl) in enumerate(
+                        pending.batch_rows
+                    ):
+                        s_cur = int(starts[r])
+                        acc_r = acc_prevs[r]
+                        used_slots = p_stbl[acc_r : acc_r + pending.width]
+                        pool.write((p_row, slice(s_cur, s_cur + pending.width - 1)), used_slots[1:])
+                else:
+                    row0 = int(rows[0])
+                    s_cur = int(starts[0])
+                    used_slots = pending.slot_table[acc_prev : acc_prev + pending.width]
+                    actual_anchor = int(pool.req_to_token[row0, s_cur - 1])
+                    extra_consumed = False
+                    if pending.extra_page_base is not None:
+                        extra_page_id = pending.extra_page_base // allocator.page_size
+                        if any(
+                            int(sl) // allocator.page_size == extra_page_id for sl in used_slots
+                        ):
+                            extra_consumed = True
+                            if actual_anchor != int(used_slots[0]):
+                                allocator.free(np.array([actual_anchor], dtype=np.int32))
+                                pool.write((row0, slice(s_cur - 1, s_cur)), used_slots[:1])
+                    pool.write((row0, slice(s_cur, s_cur + pending.width - 1)), used_slots[1:])
+                    if pending.extra_page_base is not None and not extra_consumed:
+                        allocator.free(np.array([pending.extra_page_base], dtype=np.int32))
             else:
                 if _allocate(pool, allocator, rows, starts, widths - 1) is None:
                     with self.condition:
@@ -1044,6 +1266,7 @@ class StandaloneWorker:
                         verify_buckets=step_verify_buckets,
                     )
                 )
+        self.stats["target_prepare_us"] += int((time.perf_counter() - prep_t0) * 1e6)
         with (
             jax.profiler.TraceAnnotation("standalone/ssd/target/execute_verify"),
             timing.span("target.execute_verify", rows=timing_rows),
@@ -1053,29 +1276,38 @@ class StandaloneWorker:
                 bid = pending.bid
                 self.stats["ssd_overlap_hits"] += 1
                 _post_submit()
-                s0 = int(starts[0])
-                self._maybe_launch_overlap(
-                    reqs[0],
-                    states[0],
-                    candidates[0],
-                    s0,
-                    int(rows[0]),
-                    int(pool.req_to_token[int(rows[0]), s0 - 1]),
-                    int(widths[0]),
-                    pending.ids,
-                )
+                if len(reqs) == 1 and states[0] is not None:
+                    s0 = int(starts[0])
+                    self._maybe_launch_overlap(
+                        reqs[0],
+                        states[0],
+                        candidates[0],
+                        s0,
+                        int(rows[0]),
+                        int(pool.req_to_token[int(rows[0]), s0 - 1]),
+                        int(widths[0]),
+                        pending.ids,
+                    )
+                elif len(reqs) == 2:
+                    self._maybe_launch_overlap_batch(
+                        reqs, states, candidates, starts, rows, widths, pending.ids
+                    )
+                collect_t0 = time.perf_counter()
                 with (
                     jax.profiler.TraceAnnotation("standalone/host/collect_predictions"),
                     timing.span("model.collect", batch_id=bid),
                 ):
                     predictions = np.asarray(jax.device_get(pending.ids))
+                self.stats["target_collect_us"] += int((time.perf_counter() - collect_t0) * 1e6)
                 misses = pending.misses
             elif direct_packed is not None:
                 prepared, _, logits_metadata, packed_inputs = direct_packed
+                sub_t0 = time.perf_counter()
                 with timing.span("model.submit", batch_id=bid):
                     ids, misses = predict_fused_verify(
                         self.target, prepared, logits_metadata, packed_inputs
                     )
+                self.stats["target_submit_us"] += int((time.perf_counter() - sub_t0) * 1e6)
                 _post_submit()
                 if len(reqs) == 1 and states[0] is not None:
                     s0 = int(starts[0])
@@ -1089,11 +1321,17 @@ class StandaloneWorker:
                         int(widths[0]),
                         ids,
                     )
+                elif len(reqs) == 2:
+                    self._maybe_launch_overlap_batch(
+                        reqs, states, candidates, starts, rows, widths, ids
+                    )
+                collect_t0 = time.perf_counter()
                 with (
                     jax.profiler.TraceAnnotation("standalone/host/collect_predictions"),
                     timing.span("model.collect", batch_id=bid),
                 ):
                     predictions = np.asarray(jax.device_get(ids))
+                self.stats["target_collect_us"] += int((time.perf_counter() - collect_t0) * 1e6)
             elif on_submitted is not None and _predict is _DEFAULT_PREDICT:
                 with timing.span("model.submit", batch_id=bid):
                     ids, misses = _predict_async(self.target, work, cache_metadata=True)
