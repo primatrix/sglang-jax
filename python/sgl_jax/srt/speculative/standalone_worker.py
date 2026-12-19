@@ -1059,12 +1059,13 @@ class StandaloneWorker:
                                 )
                             if any(len(state.candidates) < limit for state, limit in unready):
                                 self.stats["ssd_saguaro_fallbacks"] += 1
-                    elif n_active >= 4:
+                    elif n_active >= 6:
                         quorum = (n_active + 1) // 2
                         partial_fallback = True
+                        min_k = min(2, self.draft_tokens)
                         with timing.span("target.wait_candidates", rows=timing_rows):
                             self._wait_for_ssd_neural(
-                                states, limits, min_ready=quorum, min_per_req=1
+                                states, limits, min_ready=quorum, min_per_req=min_k
                             )
                         unready = [
                             (state, limit)

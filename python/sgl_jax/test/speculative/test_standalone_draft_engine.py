@@ -2223,10 +2223,10 @@ def test_saguaro_bs_ge2_non_blocking_partial_fallback(monkeypatch):
     assert worker.stats.get("ngram_candidates", 0) == 0
 
 
-def test_bs4_partial_k_ready_launch_avoids_waiting_for_straggler_d2_d3(monkeypatch):
-    worker, batch = small_ssd_batch(4, "ready")
-    # 3 of 4 requests have full 3 candidates; 1 straggler has 1 neural candidate.
-    worker.requests["3"].candidates = (77,)
+def test_bs8_partial_k_ready_launch_avoids_waiting_for_straggler_d3(monkeypatch):
+    worker, batch = small_ssd_batch(8, "ready")
+    # 7 of 8 requests have full 3 candidates; 1 straggler has 2 neural candidates.
+    worker.requests["7"].candidates = (77, 88)
     monkeypatch.setattr(
         standalone_module, "_predict", lambda _target, work, **_kwargs: (work.input_ids + 1, 0)
     )
@@ -2234,7 +2234,7 @@ def test_bs4_partial_k_ready_launch_avoids_waiting_for_straggler_d2_d3(monkeypat
     assert result is not None
     assert worker.stats["ssd_partial_k_launches"] == 1
     assert worker.stats.get("ssd_saguaro_fallbacks", 0) == 0
-    assert list(result[3]) == [4, 4, 4, 2]
+    assert list(result[3]) == [4, 4, 4, 4, 4, 4, 4, 3]
 
 
 def test_deferred_outcomes_queues_multiple_rounds_while_inflight():
