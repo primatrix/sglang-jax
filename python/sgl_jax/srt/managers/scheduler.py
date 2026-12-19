@@ -982,6 +982,12 @@ class Scheduler(
 
     def event_loop_normal(self):
         """A normal scheduler loop."""
+        if self.standalone_worker is not None:
+            import gc as _gc
+
+            _gc.collect()
+            _gc.freeze()
+            _gc.set_threshold(700, 10, 10000)
         while True:
             recv_reqs = (
                 self._comm_backend.recv_requests()

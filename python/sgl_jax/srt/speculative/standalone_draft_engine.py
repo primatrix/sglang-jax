@@ -393,7 +393,10 @@ def _dispatch_draft_step(
         _build_standalone_draft_step,
         _prepare_device_array,
     )
-    from sgl_jax.srt.speculative.standalone_verify import _AotStep
+    from sgl_jax.srt.speculative.standalone_verify import (
+        _AotStep,
+        _get_or_pack_static_weights,
+    )
 
     runner = worker.model_runner
     if batch.forward_mode.is_decode() and previous_ranked is None:
@@ -403,14 +406,17 @@ def _dispatch_draft_step(
             NamedSharding(worker.mesh, P("data", None)),
         )
     if not hasattr(worker, "_ssd_step"):
+        packed_leaves, unpack_plan = _get_or_pack_static_weights(worker)
         step = _build_standalone_draft_step(
-            lambda logits: _draft_topk(logits, worker.mesh, _DRAFT_TOPK)
+            lambda logits: _draft_topk(logits, worker.mesh, _DRAFT_TOPK),
+            unpack_plan=unpack_plan,
         )
         worker._ssd_step = _AotStep(
             step,
             worker,
             "ssd-draft-step",
             compiler_options_fn=decode_no_sc_gather_compiler_options_fn(),
+            model_leaves=packed_leaves,
         )
     step = worker._ssd_step
     with jax.set_mesh(worker.mesh), timing.span("draft.jit_dispatch"):

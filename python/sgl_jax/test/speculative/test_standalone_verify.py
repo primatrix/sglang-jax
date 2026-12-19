@@ -1450,3 +1450,40 @@ def test_bs2_overlap_packed_resolution_both_hit_and_partial_miss():
         _resolve_ssd_overlap_packed(packed_base, prev_out_miss, table_dev, n=n, bs=bs, width=width)
     )
     assert patched_miss[2 * n : 2 * n + 2 * width].tolist() == [-1] * (2 * width)
+
+
+def test_pack_static_weights_groups_and_unpacks_bit_exact():
+    from jax.sharding import AxisType, Mesh, NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    from sgl_jax.srt.speculative.draft_extend_fused import _unpack_model_leaves
+    from sgl_jax.srt.speculative.standalone_verify import _get_or_pack_static_weights
+
+    mesh = Mesh(
+        np.array(jax.devices()[:2]).reshape(1, 2),
+        ("data", "tensor"),
+        axis_types=(AxisType.Explicit, AxisType.Explicit),
+    )
+    sh_tp = NamedSharding(mesh, P("tensor", None))
+    sh_rep = NamedSharding(mesh, P())
+
+    # Simulate 8 layers x 2 weight types + 1 singleton embed = 17 leaves.
+    leaves = []
+    for i in range(8):
+        leaves.append(jax.device_put(np.full((4, 3), i + 1, dtype=np.float32), sh_tp))
+        leaves.append(jax.device_put(np.full((3,), i + 10, dtype=np.float32), sh_rep))
+    leaves.append(jax.device_put(np.arange(6, dtype=np.float32).reshape(2, 3), sh_tp))
+
+    worker = SimpleNamespace(model_runner=SimpleNamespace(model_state_leaves=leaves))
+    packed, plan = _get_or_pack_static_weights(worker, min_leaves=8, min_group=4)
+    assert plan is not None
+    # 17 leaves -> 3 packed arrays (2 stacked groups of 8 + 1 singleton).
+    assert len(packed) == 3
+
+    with jax.set_mesh(mesh):
+        restored = jax.jit(lambda p: _unpack_model_leaves(p, plan))(packed)
+    assert len(restored) == len(leaves)
+    for orig, got in zip(leaves, restored, strict=True):
+        assert got.shape == orig.shape
+        assert got.sharding.is_equivalent_to(orig.sharding, orig.ndim)
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(orig))
