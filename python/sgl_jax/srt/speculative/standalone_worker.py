@@ -502,8 +502,10 @@ class StandaloneWorker:
         limits: Sequence[int],
         *,
         min_ready: int | None = None,
+        min_per_req: int | None = None,
     ) -> None:
-        """Wait until at least min_ready (default: all) active requests have full proposals."""
+        """Wait until at least min_ready (default: all) active requests have full proposals,
+        and (when min_per_req is set) every active request has at least min_per_req candidates."""
         with self.condition:
             expected = []
             for state, limit in zip(states, limits, strict=True):
@@ -535,7 +537,11 @@ class StandaloneWorker:
                     pending = [
                         state for state, _, limit in expected if len(state.candidates) < limit
                     ]
-                    if len(expected) - len(pending) >= target_ready:
+                    floor_ok = min_per_req is None or all(
+                        len(state.candidates) >= min(min_per_req, limit)
+                        for state, _, limit in expected
+                    )
+                    if len(expected) - len(pending) >= target_ready and floor_ok:
                         return
                     if started is None:
                         started = time.perf_counter()
@@ -1018,11 +1024,12 @@ class StandaloneWorker:
                     ready_count = sum(
                         1 for state, limit in active_pairs if len(state.candidates) >= limit
                     )
-                    # For BS <= 8, always synchronize all active requests via
-                    # Active-First repair (~3.8 ms) so Draft launches its branch
-                    # cohort at t=0 of Target verify (avoiding partial-fallback
-                    # phase-shift) and every row yields full ~3.04 tok/step.
-                    # Only apply quorum partial fallback for large batches (BS >= 9).
+                    # For BS <= 3 (including BS=1 and BS=2 Overlap-1), synchronize
+                    # all active requests to full limit so every row has uniform width.
+                    # For BS = 4..8, use Partial-K Ready Launch: require >= 50% full-ready
+                    # AND every active request >= 1 neural candidate (zero phase-shift!),
+                    # avoiding multi-ms stalls waiting for a single straggler's d2/d3.
+                    # For BS >= 9, use quorum partial fallback.
                     n_active = len(active_pairs)
                     if n_active >= 9:
                         quorum = (n_active * 5 + 7) // 8
@@ -1052,6 +1059,29 @@ class StandaloneWorker:
                                 )
                             if any(len(state.candidates) < limit for state, limit in unready):
                                 self.stats["ssd_saguaro_fallbacks"] += 1
+                    elif n_active >= 4:
+                        quorum = (n_active + 1) // 2
+                        partial_fallback = True
+                        with timing.span("target.wait_candidates", rows=timing_rows):
+                            self._wait_for_ssd_neural(
+                                states, limits, min_ready=quorum, min_per_req=1
+                            )
+                        unready = [
+                            (state, limit)
+                            for state, limit in active_pairs
+                            if len(state.candidates) < limit
+                        ]
+                        if unready:
+                            self.condition.wait_for(
+                                lambda: self.stopping
+                                or all(
+                                    state.failed or len(state.candidates) >= limit
+                                    for state, limit in unready
+                                ),
+                                timeout=0.0003,
+                            )
+                            if any(len(state.candidates) < limit for state, limit in unready):
+                                self.stats["ssd_partial_k_launches"] += 1
                     else:
                         with timing.span("target.wait_candidates", rows=timing_rows):
                             self._wait_for_ssd_neural(states, limits)
@@ -1102,6 +1132,9 @@ class StandaloneWorker:
             if on_submitted is not None:
                 on_submitted()
 
+        # Dispatch PlanBatchRequest immediately BEFORE Target prepare + jit_dispatch
+        # (~1.4-1.6 ms head start for Draft's branch cohort on every non-overlap step).
+        _send_plans()
         prep_t0 = time.perf_counter()
         with (
             jax.profiler.TraceAnnotation("standalone/ssd/target/prepare_verify"),

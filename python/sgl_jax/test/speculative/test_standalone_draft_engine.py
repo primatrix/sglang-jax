@@ -2153,7 +2153,7 @@ def test_saguaro_geometric_fanout_and_top4_recovery_commit():
     assert worker._saguaro_fanout_budget() == {0: 2, 1: 2, 2: 2, 3: 2}
     for i in range(3, 5):
         worker.requests[f"r{i}"] = DraftRequest(DraftNode(DraftStream([i], 3)))
-    assert worker._saguaro_fanout_budget() == {0: 1, 1: 1, 3: 2}
+    assert worker._saguaro_fanout_budget() is None
     for i in range(5, 9):
         worker.requests[f"r{i}"] = DraftRequest(DraftNode(DraftStream([i], 3)))
     assert worker._saguaro_fanout_budget() == {0: 1, 3: 1}
@@ -2221,6 +2221,20 @@ def test_saguaro_bs_ge2_non_blocking_partial_fallback(monkeypatch):
     assert wait_called is False
     assert worker.stats["ssd_saguaro_fallbacks"] == 1
     assert worker.stats.get("ngram_candidates", 0) == 0
+
+
+def test_bs4_partial_k_ready_launch_avoids_waiting_for_straggler_d2_d3(monkeypatch):
+    worker, batch = small_ssd_batch(4, "ready")
+    # 3 of 4 requests have full 3 candidates; 1 straggler has 1 neural candidate.
+    worker.requests["3"].candidates = (77,)
+    monkeypatch.setattr(
+        standalone_module, "_predict", lambda _target, work, **_kwargs: (work.input_ids + 1, 0)
+    )
+    result = worker.verify(batch)
+    assert result is not None
+    assert worker.stats["ssd_partial_k_launches"] == 1
+    assert worker.stats.get("ssd_saguaro_fallbacks", 0) == 0
+    assert list(result[3]) == [4, 4, 4, 2]
 
 
 def test_deferred_outcomes_queues_multiple_rounds_while_inflight():

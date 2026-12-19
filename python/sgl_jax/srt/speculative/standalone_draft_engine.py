@@ -1141,7 +1141,8 @@ class _DraftEngine:
                 or (
                     state.active not in selected_nodes
                     and not state.active.failed
-                    and state.active.stream.ahead < self.draft_tokens
+                    and state.active.stream.ahead
+                    < (len(state.window) if state.window is not None else self.draft_tokens)
                     and len(state.active.stream.committed) + state.active.stream.ahead - 1
                     < self.draft.max_req_len
                 )
@@ -1450,10 +1451,6 @@ class _DraftEngine:
                 extra -= 1
                 pos = (pos + 1) % k
             return budget
-        if active_reqs >= 2 and active_reqs * 4 <= effective_cap and k in (3, 4):
-            # At 2..4 reqs/shard (e.g. BS=8 under DP2), swap low-probability acc=2
-            # for a high-probability Top-2 all-accepted bonus branch.
-            return {0: 1, 1: 1, k: 2}
         if active_reqs * (k + 1) <= effective_cap:
             return None
         if active_reqs * 2 <= effective_cap:
@@ -1517,7 +1514,8 @@ class _DraftEngine:
                 urgent_active = any(
                     not state.active.failed
                     and not state.active.prefetched
-                    and state.active.stream.ahead < self.draft_tokens
+                    and state.active.stream.ahead
+                    < (len(state.window) if state.window is not None else self.draft_tokens)
                     and len(state.active.stream.committed) + state.active.stream.ahead - 1
                     < self.draft.max_req_len
                     for state in self.requests.values()
