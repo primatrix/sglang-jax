@@ -485,9 +485,13 @@ class StandaloneWorker:
 
     @partial(jax.profiler.annotate_function, name="standalone/ssd/target/wait_neural_candidates")
     def _wait_for_ssd_neural(
-        self, states: Sequence[_TargetRequest | None], limits: Sequence[int]
+        self,
+        states: Sequence[_TargetRequest | None],
+        limits: Sequence[int],
+        *,
+        min_ready: int | None = None,
     ) -> None:
-        """Wait for complete current-prefix neural proposals."""
+        """Wait until at least min_ready (default: all) active requests have full proposals."""
         with self.condition:
             expected = []
             for state, limit in zip(states, limits, strict=True):
@@ -496,6 +500,7 @@ class StandaloneWorker:
                 if state is None:
                     raise RuntimeError("SSD neural verification requires an open Draft request")
                 expected.append((state, state.round_id, limit))
+            target_ready = len(expected) if min_ready is None else min(min_ready, len(expected))
             started = None
             try:
                 while expected:
@@ -518,7 +523,7 @@ class StandaloneWorker:
                     pending = [
                         state for state, _, limit in expected if len(state.candidates) < limit
                     ]
-                    if not pending:
+                    if len(expected) - len(pending) >= target_ready:
                         return
                     if started is None:
                         started = time.perf_counter()
@@ -682,7 +687,7 @@ class StandaloneWorker:
             prepared, _, logits_metadata, packed_base = direct_base
 
             deadline = time.perf_counter() + wait_budget_s
-            max_branches = max(8, width)
+            max_branches = max(16, width)
             extracted: dict[tuple[int, int], tuple[int, ...]] = {}
             all_acc_ready_at: float | None = None
             with self.condition:
@@ -823,18 +828,20 @@ class StandaloneWorker:
                     ready_count = sum(
                         1 for state, limit in active_pairs if len(state.candidates) >= limit
                     )
-                    # Roofline-optimal ready-fraction gate: Target verify (12-20 ms)
-                    # is 3-5x slower than a Draft TP2 repair (~3.8 ms), so skipping
-                    # wait with empty rows only improves throughput when >= 75% of
-                    # active rows are ready (or >= 62.5% for BS >= 6, e.g. 5/8).
+                    # Quorum wait for BS >= 4: wait only until >= 75% (BS=4..5) or
+                    # >= 62.5% (BS >= 6) of active rows are ready instead of paying
+                    # the worst straggler's tail latency for 100% completion.
                     n_active = len(active_pairs)
-                    enough_ready = (
-                        (ready_count * 8 >= n_active * 5)
+                    quorum = (
+                        (n_active * 5 + 7) // 8
                         if n_active >= 6
-                        else (ready_count * 4 >= n_active * 3)
+                        else ((n_active * 3 + 3) // 4 if n_active >= 4 else n_active)
                     )
-                    if n_active >= 2 and enough_ready:
+                    if n_active >= 4:
                         partial_fallback = True
+                        if ready_count < quorum:
+                            with timing.span("target.wait_candidates", rows=timing_rows):
+                                self._wait_for_ssd_neural(states, limits, min_ready=quorum)
                         unready = [
                             (state, limit)
                             for state, limit in active_pairs

@@ -1928,6 +1928,7 @@ def test_promoted_window_seeds_bonus_then_batches_all_four_branches(monkeypatch,
     worker.plan("r", 0, [11, 12, 13])
     assert set(key[0] for key in state.branches) == {0, 1, 2}
     assert all(node.prefetched for node in state.branches.values())
+    worker.draft_batch_limit = 4
     batches = []
 
     def predict(draft, batch, previous=None):
@@ -2139,6 +2140,8 @@ def test_saguaro_geometric_fanout_and_top4_recovery_commit():
     worker = bare_worker()
     worker.draft_tokens = 3
     worker.draft_batch_limit = 32
+    assert worker._saguaro_fanout_budget() == {0: 5, 1: 4, 2: 4, 3: 3}
+    worker.draft_batch_limit = 8
     assert worker._saguaro_fanout_budget() == {0: 3, 1: 2, 2: 2, 3: 1}
     worker.draft_tokens = 5
     assert worker._saguaro_fanout_budget() == {0: 2, 1: 2, 2: 1, 3: 1, 4: 1, 5: 1}
@@ -2166,6 +2169,7 @@ def test_saguaro_geometric_fanout_and_top4_recovery_commit():
     req.plan([11, 12, 13])
 
     worker.requests = {"r": req}
+    worker.draft_batch_limit = 8
     fanout = worker._saguaro_fanout_budget()
     created = req.prepare_branches(3, fanout_by_accept=fanout)
     assert created == 8

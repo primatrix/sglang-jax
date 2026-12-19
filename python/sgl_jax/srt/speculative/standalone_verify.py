@@ -381,7 +381,7 @@ def prepare_overlap_branch_table(
 ):
     """Pack Round N candidates + Round N+1 multi-recovery branch & physical slot table."""
     width = draft_tokens + 1
-    max_branches = max(8, width)
+    max_branches = max(16, width)
     slot_len = 2 * width - 1
     assert len(slot_table) == slot_len
     cands_offset = width + 2 * max_branches

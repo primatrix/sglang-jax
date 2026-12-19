@@ -275,7 +275,7 @@ def _gather_draft_ranked(ranked, source_rows):
     return jnp.where(source_rows[:, None] >= 0, selected, 0)
 
 
-_DRAFT_TOPK = 4
+_DRAFT_TOPK = 6
 
 
 @partial(jax.profiler.annotate_function, name="standalone/draft/precompile_compaction")
@@ -1423,7 +1423,11 @@ class _DraftEngine:
         """
         active_reqs = max(1, len(self.requests))
         k = self.draft_tokens
-        effective_cap = min(self.draft_batch_limit, 8 if active_reqs == 1 else 16)
+        effective_cap = min(self.draft_batch_limit, 16)
+        if active_reqs == 1 and effective_cap >= 16 and k == 3:
+            # 16 geometric branches (incl. Top-3 bonus tokens at acc=3) fit in bs=16
+            # on Draft TP2 (~6 ms < 7.85 ms Target window) and lift BS=1 b_hit/ovl > 87%.
+            return {0: 5, 1: 4, 2: 4, 3: 3}
         if active_reqs * 8 <= effective_cap and 3 <= k <= 6:
             if k == 3:
                 return {0: 3, 1: 2, 2: 2, 3: 1}

@@ -983,7 +983,7 @@ def _resolve_ssd_overlap_packed(
     else:
         p_base, p_prev, p_table = packed_base, prev_predictions, branch_table
 
-    max_branches = max(8, width)
+    max_branches = max(16, width)
     prev_cands = p_table[:k]
     prev_preds = p_prev[:width]
     matches = prev_cands == prev_preds[:k]
