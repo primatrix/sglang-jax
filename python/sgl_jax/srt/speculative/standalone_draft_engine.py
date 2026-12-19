@@ -443,6 +443,56 @@ def _dispatch_draft_step(
     return ranked, misses
 
 
+_DEFAULT_PREDICT_STEP_ASYNC = _predict_step_async
+
+
+def _dispatch_draft_multistep(
+    worker,
+    direct_packed,
+    *,
+    num_steps: int,
+    page_copy_pairs=None,
+):
+    """Dispatch a fused K-step Draft megakernel (page copy + K decode steps in ONE JIT)."""
+    from sgl_jax.srt.model_executor.aot_dispatch import (
+        decode_no_sc_gather_compiler_options_fn,
+    )
+    from sgl_jax.srt.speculative.draft_extend_fused import (
+        _build_standalone_draft_multistep,
+    )
+    from sgl_jax.srt.speculative.standalone_verify import _AotStep
+
+    runner = worker.model_runner
+    prepared, _, logits_metadata, packed_inputs = direct_packed
+    steps = getattr(worker, "_ssd_multistep_steps", None)
+    if steps is None:
+        steps = worker._ssd_multistep_steps = {}
+    step = steps.get(num_steps)
+    if step is None:
+        step = steps[num_steps] = _AotStep(
+            _build_standalone_draft_multistep(
+                lambda logits: _draft_topk(logits, worker.mesh, _DRAFT_TOPK),
+                num_steps,
+            ),
+            worker,
+            f"ssd-draft-multistep-{num_steps}",
+            compiler_options_fn=decode_no_sc_gather_compiler_options_fn(),
+        )
+    with jax.set_mesh(worker.mesh), timing.span("draft.multistep_jit_dispatch"):
+        ranked_all, updates = step.dispatcher(
+            prepared.forward_batch,
+            runner.memory_pools,
+            logits_metadata,
+            packed_inputs,
+            page_copy_pairs,
+        )
+    misses = step.dispatcher.last_call_missed
+    runner.memory_pools.replace_all(updates)
+    worker._ssd_step_context = None
+    ranked_all.copy_to_host_async()
+    return ranked_all, misses
+
+
 def _limit_draft_execution_batch(worker, max_rows: int) -> None:
     """Restrict executable buckets without shrinking request/KV pool ownership.
 
@@ -714,6 +764,34 @@ class _DraftEngine:
                         )
                         jax.block_until_ready(pending_copy)
                         misses += copy_misses
+                        # Warm fused K-step Draft megakernel for branch cohort buckets (bs=4, 8, 16).
+                        if count is None and batch_size in (4, 8, 16):
+                            cache = getattr(self.draft, "_standalone_verify_metadata_cache", None)
+                            if cache is not None:
+                                ms_steps = (
+                                    self.draft_tokens + 1
+                                    if self.draft_tokens in self.branch_accept_lengths
+                                    else self.draft_tokens
+                                )
+                                direct_ms = cache.prepare_packed_target_direct(
+                                    self.draft,
+                                    np.array([node.req_pool_idx for node in nodes], dtype=np.int32),
+                                    np.zeros(batch_size, dtype=np.int32),
+                                    np.ones(batch_size, dtype=np.int32),
+                                    inputs,
+                                    slots,
+                                    None,
+                                )
+                                if direct_ms is not None:
+                                    for pairs_arg in (None, dummy_pairs):
+                                        p_ms, ms_misses = _dispatch_draft_multistep(
+                                            self.draft,
+                                            direct_ms,
+                                            num_steps=ms_steps,
+                                            page_copy_pairs=pairs_arg,
+                                        )
+                                        jax.block_until_ready(p_ms)
+                                        misses += ms_misses
                 else:
                     _, misses = _predict(self.draft, work, top_k=1)
             finally:
@@ -1219,6 +1297,142 @@ class _DraftEngine:
                 for key, state, node, _end, position in selected
             ]
 
+    def _run_multistep_cohort(
+        self,
+        selected: list[DraftSelection],
+        _inputs: Sequence[Sequence[int]],
+        direct_packed,
+        *,
+        num_steps: int,
+        page_copy_pairs=None,
+        deferred_dead: set[DraftNode] | None = None,
+    ) -> None:
+        """Run a fused K-step Draft megakernel behind an outcome fence."""
+        state_keys = {}
+        for request_key, state, *_rest in selected:
+            state_keys.setdefault(id(state), (state, request_key))
+        tracked = tuple(state_keys.values())
+        with self.condition:
+            for state, _request_key in tracked:
+                state.inflight_cohorts += 1
+        try:
+            started = time.perf_counter()
+            last_collect = getattr(self, "_last_collect_ts", None)
+            if last_collect is not None:
+                self.stats["draft_restarts"] += 1
+                elapsed_us = int((started - last_collect) * 1e6)
+                wait_us = getattr(self, "_wait_for_work_since_collect_us", 0)
+                self.stats["draft_cohort_elapsed_us"] += elapsed_us
+                self.stats["draft_cohort_wait_for_work_us"] += wait_us
+                self.stats["draft_cohort_non_wait_us"] += max(0, elapsed_us - wait_us)
+                self._wait_for_work_since_collect_us = 0
+                self.stats["draft_restart_decode"] += 1
+            self.producer_phase = "forward"
+            timing_rows = self._timing_rows(selected)
+            with timing.span("draft.multistep_submit", rows=timing_rows):
+                pending, misses = _dispatch_draft_multistep(
+                    self.draft,
+                    direct_packed,
+                    num_steps=num_steps,
+                    page_copy_pairs=page_copy_pairs,
+                )
+            if deferred_dead:
+                release_started = time.perf_counter()
+                self.draft_kv.free_many(deferred_dead)
+                deferred_dead.clear()
+                self.stats["draft_kv_release_us"] += int(
+                    (time.perf_counter() - release_started) * 1e6
+                )
+                self.stats["draft_kv_release_calls"] += 1
+            with jax.profiler.TraceAnnotation("standalone/ssd/draft/collect_multistep"):
+                self.producer_phase = "collect"
+                with timing.span("draft.multistep_collect", rows=timing_rows):
+                    predictions = np.asarray(jax.device_get(pending))
+            for idx, (_key, _state, node, _end, _pos) in enumerate(selected):
+                for step_idx in range(num_steps - 1):
+                    node.processed.append(int(predictions[idx, step_idx, 0]))
+            self._accept_multistep(selected, predictions, num_steps, misses, started)
+            self._last_collect_ts = time.perf_counter()
+        finally:
+            deferred = []
+            with self.condition:
+                for state, request_key in tracked:
+                    state.inflight_cohorts -= 1
+                    if state.inflight_cohorts == 0 and state.deferred_outcomes:
+                        while state.deferred_outcomes:
+                            deferred.append((state, request_key, state.deferred_outcomes.popleft()))
+                    if state.inflight_cohorts == 0:
+                        state.retained_nodes.clear()
+            for state, request_key, outcome in deferred:
+                if self.requests.get(request_key) is state:
+                    self.commit(request_key, *outcome)
+
+    def _accept_multistep(
+        self, selected, predictions, num_steps: int, misses: int, started: float
+    ) -> None:
+        with jax.profiler.TraceAnnotation("standalone/ssd/draft/accept_multistep"):
+            publications = []
+            branch_publications = []
+            with self.condition:
+                for idx, (request_key, state, node, base_end, base_pos) in enumerate(selected):
+                    current = self.requests.get(request_key)
+                    if current is not state:
+                        self.stats["draft_discarded"] += num_steps
+                        continue
+                    for step_idx in range(num_steps):
+                        tokens = predictions[idx, step_idx]
+                        end_s = base_end + step_idx
+                        pos_s = base_pos + step_idx
+                        node.predictions[end_s] = tuple(int(token) for token in tokens)
+                        if node.stream.publish(0, pos_s, int(tokens[0])):
+                            self.stats["draft_published"] += 1
+                        else:
+                            self.stats["draft_discarded"] += 1
+                    if node in state.retained_nodes:
+                        continue
+                    if node not in state.nodes():
+                        self.stats["draft_discarded"] += 1
+                        if not state.rebase_inflight(node):
+                            continue
+                        self.stats["draft_rebased_inflight"] += 1
+                        node = state.active
+                    if node is state.active and not node.external_candidates:
+                        if state.repair_started_at is not None:
+                            self.stats["active_repair_ready_us"] += int(
+                                (time.perf_counter() - state.repair_started_at) * 1e6
+                            )
+                            self.stats["active_repair_ready_count"] += 1
+                            state.repair_started_at = None
+                        publications.append(
+                            (
+                                request_key,
+                                state.round_id,
+                                tuple(islice(node.stream.candidates, self.draft_tokens)),
+                            )
+                        )
+                    elif node is not state.active:
+                        branch_publications.append(
+                            (
+                                request_key,
+                                state.round_id,
+                                tuple(node.stream.committed[len(state.active.stream.committed) :]),
+                                tuple(islice(node.stream.candidates, self.draft_tokens)),
+                            )
+                        )
+                self.stats["draft_multistep_cohorts"] += 1
+                self.stats["draft_forwards"] += num_steps
+                self.stats["draft_rows"] += len(selected) * num_steps
+                self.stats["draft_max_batch"] = max(self.stats["draft_max_batch"], len(selected))
+                self.stats["draft_compile_misses"] += misses
+                self.stats["draft_forward_us"] += int((time.perf_counter() - started) * 1e6)
+                self.condition.notify_all()
+        with jax.profiler.TraceAnnotation("standalone/ssd/draft/publish_candidates"):
+            for request_key, round_id, candidates in publications:
+                self.publish(request_key, round_id, candidates, False, False)
+            for publication in branch_publications:
+                self.publish_branch(*publication)
+                self.stats["eager_branch_publications"] += 1
+
     def _run_split_steps(
         self,
         selected: list[DraftSelection],
@@ -1706,13 +1920,65 @@ class _DraftEngine:
                         allocated_ends=[len(node.processed) for node in nodes],
                         skip_cache_loc=direct_packed is not None,
                     )
-                self._run_split_steps(
-                    selected,
-                    work,
-                    page_copy_pairs=page_copy_pairs,
-                    deferred_dead=deferred_dead,
-                    direct_packed=direct_packed,
-                )
+                use_multistep = False
+                ms_steps = 0
+                if (
+                    self.mode == "ssd"
+                    and is_decode
+                    and direct_packed is not None
+                    and not urgent_active
+                    and _predict_step_async is _DEFAULT_PREDICT_STEP_ASYNC
+                    and self.draft_tokens >= 2
+                    and all(
+                        node is not state.active and node.stream.ahead == 0 and end == position
+                        for _, state, node, end, position in selected
+                    )
+                ):
+                    _, bs_buckets, _ = self.draft.get_precompile_paddings()
+                    ms_bucket, _ = pad_to_bucket(len(nodes), bs_buckets)
+                    cand_steps = self._candidate_limit(selected[0][1], selected[0][2])
+                    page_size = self.draft_allocator.page_size
+                    if (
+                        ms_bucket in (4, 8, 16)
+                        and cand_steps >= 2
+                        and page_size > 1
+                        and all(
+                            self._candidate_limit(st, nd) == cand_steps
+                            for _, st, nd, _, _ in selected
+                        )
+                        and all(
+                            int(s) > 0
+                            and (int(s) + cand_steps - 1) // page_size == (int(s) - 1) // page_size
+                            and int(s) + cand_steps < self.draft.max_req_len
+                            for s in starts
+                        )
+                    ):
+                        use_multistep = True
+                        ms_steps = cand_steps
+                if use_multistep:
+                    # Pre-write the remaining contiguous intra-page KV slots for steps 1..ms_steps-1.
+                    for idx, (row_i, s_i) in enumerate(zip(rows, starts, strict=True)):
+                        slot0 = int(slots[idx])
+                        self.draft_pool.write(
+                            (int(row_i), slice(int(s_i) + 1, int(s_i) + ms_steps)),
+                            np.arange(slot0 + 1, slot0 + ms_steps, dtype=np.int32),
+                        )
+                    self._run_multistep_cohort(
+                        selected,
+                        inputs,
+                        direct_packed,
+                        num_steps=ms_steps,
+                        page_copy_pairs=page_copy_pairs,
+                        deferred_dead=deferred_dead,
+                    )
+                else:
+                    self._run_split_steps(
+                        selected,
+                        work,
+                        page_copy_pairs=page_copy_pairs,
+                        deferred_dead=deferred_dead,
+                        direct_packed=direct_packed,
+                    )
             except Exception:
                 if deferred_dead:
                     self.draft_kv.free_many(deferred_dead)

@@ -2348,3 +2348,134 @@ def test_sharded_draft_transport_dp2_routing_and_snapshot_merge():
         assert snap.values["draft_max_batch"] == 16
     finally:
         transport.close()
+
+
+def test_fused_multistep_draft_megakernel_matches_sequential_steps():
+    import jax
+    import jax.numpy as jnp
+    from flax import nnx
+
+    from sgl_jax.srt.layers.attention.flashattention_backend import (
+        FlashAttentionMetadata,
+    )
+    from sgl_jax.srt.layers.logits_processor import LogitsMetadata
+    from sgl_jax.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+    from sgl_jax.srt.speculative.draft_extend_fused import (
+        _build_standalone_draft_multistep,
+    )
+
+    class FakeAttnBackend:
+        def __init__(self, forward_metadata, page_size=16):
+            self.forward_metadata = forward_metadata
+            self.page_size = page_size
+
+    jax.tree_util.register_pytree_node(
+        FakeAttnBackend,
+        lambda b: ((b.forward_metadata,), b.page_size),
+        lambda ps, c: FakeAttnBackend(c[0], ps),
+    )
+
+    class FakeKVPool:
+        def __init__(self, buf):
+            self.kv_buffer = [buf]
+
+    class FakeMemPools:
+        def __init__(self, buf):
+            self.token_to_kv_pool = FakeKVPool(buf)
+
+        def replace_all(self, updates):
+            self.token_to_kv_pool.kv_buffer = updates
+
+    jax.tree_util.register_pytree_node(
+        FakeKVPool, lambda p: ((p.kv_buffer,), None), lambda _, c: FakeKVPool(c[0][0])
+    )
+    jax.tree_util.register_pytree_node(
+        FakeMemPools,
+        lambda m: ((m.token_to_kv_pool,), None),
+        lambda _, c: FakeMemPools(c[0].kv_buffer[0]),
+    )
+
+    class FakeDraftModel(nnx.Module):
+        def __init__(self):
+            self.scale = nnx.Param(jnp.int32(1))
+
+        def __call__(self, fb, mem_pools, _lm):
+            buf = mem_pools.token_to_kv_pool.kv_buffer[0]
+            valid = fb.out_cache_loc >= 0
+            safe_loc = jnp.where(valid, fb.out_cache_loc, 0)
+            prev_vals = buf.at[safe_loc].get(out_sharding=jax.typeof(safe_loc).sharding)
+            vals = jnp.where(valid, fb.input_ids + fb.positions, prev_vals)
+            buf = buf.at[safe_loc].set(vals, out_sharding=jax.typeof(buf).sharding)
+            vocab = 32
+            next_tok = (fb.input_ids + self.scale.value) % vocab
+            logits = (
+                jax.nn.one_hot(next_tok, vocab) * 10.0
+                + jax.nn.one_hot((next_tok + 1) % vocab, vocab) * 5.0
+            )
+            return SimpleNamespace(next_token_logits=logits), [buf], None, None
+
+    model = FakeDraftModel()
+    model_def, model_state = nnx.split(model)
+    model_leaves, model_state_def = jax.tree_util.tree_flatten(model_state)
+
+    def ranker(logits):
+        return jnp.argsort(-logits, axis=-1)[:, :2].astype(jnp.int32)
+
+    fn = _build_standalone_draft_multistep(ranker, num_steps=4)
+    bs = 4
+    n = 4
+    mesh = jax.sharding.Mesh(
+        np.array(jax.devices()[:1]).reshape(1, 1),
+        ("data", "tensor"),
+        axis_types=(jax.sharding.AxisType.Explicit, jax.sharding.AxisType.Explicit),
+    )
+    sh = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("data"))
+    fa_meta = FlashAttentionMetadata(
+        cu_q_lens=jax.device_put(np.arange(bs + 1, dtype=np.int32), sh),
+        cu_kv_lens=jax.device_put(np.zeros(bs + 1, dtype=np.int32), sh),
+        page_indices=jax.device_put(np.zeros(4, dtype=np.int32), sh),
+        seq_lens=jax.device_put(np.zeros(bs, dtype=np.int32), sh),
+        distribution=jax.device_put(np.array([2, 2, 2], dtype=np.int32), sh),
+    )
+    fb = ForwardBatch(
+        bid=0,
+        forward_mode=ForwardMode.DECODE,
+        batch_size=bs,
+        input_ids=jax.device_put(np.zeros(n, dtype=np.int32), sh),
+        req_pool_indices=jax.device_put(np.zeros(bs, dtype=np.int32), sh),
+        seq_lens=jax.device_put(np.zeros(bs, dtype=np.int32), sh),
+        out_cache_loc=jax.device_put(np.full(n, -1, dtype=np.int32), sh),
+        positions=jax.device_put(np.zeros(n, dtype=np.int32), sh),
+        extend_prefix_lens=None,
+        extend_seq_lens=None,
+        attn_backend=FakeAttnBackend(fa_meta, page_size=16),
+    )
+    lm = LogitsMetadata(forward_mode=ForwardMode.DECODE)
+    packed = np.zeros(3 * n + 4 * bs + 4, dtype=np.int32)
+    packed[0:2] = [3, 10]
+    packed[n : n + 2] = [5, 7]
+    packed[2 * n : 3 * n] = [20, 40, -1, -1]
+    packed[3 * n : 3 * n + 2] = [6, 8]
+    rep = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    model_leaves = [jax.device_put(x, rep) for x in model_leaves]
+    mem = FakeMemPools(jax.device_put(np.zeros(64, dtype=np.int32), rep))
+
+    with jax.set_mesh(mesh):
+        ranked_all, updates = fn(
+            model_def,
+            model_state_def,
+            model_leaves,
+            fb,
+            mem,
+            lm,
+            jax.device_put(packed, sh),
+            None,
+        )
+    ranked_np = np.asarray(ranked_all)
+    assert ranked_np.shape == (bs, 4, 2)
+    assert ranked_np[0, :, 0].tolist() == [4, 5, 6, 7]
+    assert ranked_np[0, :, 1].tolist() == [5, 6, 7, 8]
+    assert ranked_np[1, :, 0].tolist() == [11, 12, 13, 14]
+    kv_np = np.asarray(updates[0])
+    assert kv_np[20:24].tolist() == [3 + 5, 4 + 6, 5 + 7, 6 + 8]
+    assert kv_np[40:44].tolist() == [10 + 7, 11 + 8, 12 + 9, 13 + 10]
