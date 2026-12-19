@@ -2140,9 +2140,9 @@ def test_saguaro_geometric_fanout_and_top4_recovery_commit():
     worker = bare_worker()
     worker.draft_tokens = 3
     worker.draft_batch_limit = 32
-    assert worker._saguaro_fanout_budget() == {0: 5, 1: 4, 2: 4, 3: 3}
+    assert worker._saguaro_fanout_budget() == {0: 2, 1: 2, 2: 2, 3: 2}
     worker.draft_batch_limit = 8
-    assert worker._saguaro_fanout_budget() == {0: 3, 1: 2, 2: 2, 3: 1}
+    assert worker._saguaro_fanout_budget() == {0: 2, 1: 2, 2: 2, 3: 2}
     worker.draft_tokens = 5
     assert worker._saguaro_fanout_budget() == {0: 2, 1: 2, 2: 1, 3: 1, 4: 1, 5: 1}
     worker.draft_tokens = 3
@@ -2150,7 +2150,7 @@ def test_saguaro_geometric_fanout_and_top4_recovery_commit():
     assert worker._saguaro_fanout_budget() is None
     worker.draft_batch_limit = 32
     worker.requests["r2"] = DraftRequest(DraftNode(DraftStream([2], 3)))
-    assert worker._saguaro_fanout_budget() == {0: 3, 1: 2, 2: 2, 3: 1}
+    assert worker._saguaro_fanout_budget() == {0: 2, 1: 2, 2: 2, 3: 2}
     for i in range(3, 5):
         worker.requests[f"r{i}"] = DraftRequest(DraftNode(DraftStream([i], 3)))
     assert worker._saguaro_fanout_budget() is None
@@ -2176,26 +2176,26 @@ def test_saguaro_geometric_fanout_and_top4_recovery_commit():
     assert sorted(req.branches.keys()) == [
         (0, 21),
         (0, 31),
-        (0, 41),
         (1, 22),
         (1, 32),
         (2, 23),
         (2, 33),
         (3, 14),
+        (3, 24),
     ]
-    # Top-4 recovery branch (0, 41) promotes cleanly on reject at position 0.
-    req.branches[(0, 41)].stream.candidates.append(91)
-    req.pending_outcome = (0, 41)
-    status = req.commit([41])
+    # Top-2 bonus branch (3, 24) promotes cleanly on all-accepted with bonus 24.
+    req.branches[(3, 24)].stream.candidates.append(91)
+    req.pending_outcome = (3, 24)
+    status = req.commit([11, 12, 13, 24])
     assert status == "branch_ready_hits"
-    assert req.active.stream.committed == [1, 2, 3, 41]
+    assert req.active.stream.committed == [1, 2, 3, 11, 12, 13, 24]
     assert list(req.active.stream.candidates) == [91]
 
 
 def test_saguaro_bs_ge2_non_blocking_partial_fallback(monkeypatch):
-    worker, batch = small_ssd_batch(4, "ready")
-    # 3 of 4 requests ready (75% >= threshold) -> non-blocking partial fallback without wait.
-    worker.requests["3"].candidates = ()
+    worker, batch = small_ssd_batch(10, "ready")
+    # 9 of 10 requests ready (>= quorum for BS >= 9) -> non-blocking partial fallback.
+    worker.requests["9"].candidates = ()
 
     wait_called = False
 

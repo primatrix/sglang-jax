@@ -687,7 +687,7 @@ class StandaloneWorker:
             prepared, _, logits_metadata, packed_base = direct_base
 
             deadline = time.perf_counter() + wait_budget_s
-            max_branches = max(16, width)
+            max_branches = max(8, width)
             extracted: dict[tuple[int, int], tuple[int, ...]] = {}
             all_acc_ready_at: float | None = None
             with self.condition:
@@ -828,16 +828,14 @@ class StandaloneWorker:
                     ready_count = sum(
                         1 for state, limit in active_pairs if len(state.candidates) >= limit
                     )
-                    # Quorum wait for BS >= 4: wait only until >= 75% (BS=4..5) or
-                    # >= 62.5% (BS >= 6) of active rows are ready instead of paying
-                    # the worst straggler's tail latency for 100% completion.
+                    # For BS <= 8, always synchronize all active requests via
+                    # Active-First repair (~3.8 ms) so Draft launches its branch
+                    # cohort at t=0 of Target verify (avoiding partial-fallback
+                    # phase-shift) and every row yields full ~3.04 tok/step.
+                    # Only apply quorum partial fallback for large batches (BS >= 9).
                     n_active = len(active_pairs)
-                    quorum = (
-                        (n_active * 5 + 7) // 8
-                        if n_active >= 6
-                        else ((n_active * 3 + 3) // 4 if n_active >= 4 else n_active)
-                    )
-                    if n_active >= 4:
+                    if n_active >= 9:
+                        quorum = (n_active * 5 + 7) // 8
                         partial_fallback = True
                         if ready_count < quorum:
                             with timing.span("target.wait_candidates", rows=timing_rows):
