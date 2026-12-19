@@ -1106,12 +1106,7 @@ class _DraftEngine:
             else self.draft_tokens
         )
         lengths = state.branch_accept_lengths
-        # For BS >= 4, skip pre-seeding the 4th bonus step on speculative branches
-        # (only 1 branch wins; skipping step 3 cuts branch cohort latency by 25% so
-        # Draft finishes well inside Target's verify window without fencing repairs).
-        if (node is state.active or len(self.requests) < 4) and (
-            lengths is None or window in lengths
-        ):
+        if lengths is None or window in lengths:
             limit = max(limit, window + 1)
         return min(self.capacity, limit)
 
@@ -1449,9 +1444,8 @@ class _DraftEngine:
             return budget
         if active_reqs * (k + 1) <= effective_cap:
             return None
-        # At BS >= 5 (e.g. BS=8), 16 Draft rows cause ~4 ms fencing stalls on
-        # ~97% miss rounds; 1 bonus branch/req ({K: 1} = 8 rows) finishes in ~3.5 ms
-        # with zero fencing so Active-First repairs start immediately at t=0.
+        if active_reqs * 2 <= effective_cap:
+            return {0: 1, k: 1}
         return {k: 1}
 
     def _produce(self) -> None:
