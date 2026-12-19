@@ -765,14 +765,12 @@ class _DraftEngine:
                         jax.block_until_ready(pending_copy)
                         misses += copy_misses
                         # Warm fused K-step Draft megakernel for branch cohort buckets (bs=4, 8, 16).
+                        # Run exactly draft_tokens (K) steps so d1..dK publish immediately;
+                        # the optional K+1 bonus-seed step runs afterward while Target is busy.
                         if count is None and batch_size in (4, 8, 16):
                             cache = getattr(self.draft, "_standalone_verify_metadata_cache", None)
                             if cache is not None:
-                                ms_steps = (
-                                    self.draft_tokens + 1
-                                    if self.draft_tokens in self.branch_accept_lengths
-                                    else self.draft_tokens
-                                )
+                                ms_steps = self.draft_tokens
                                 direct_ms = cache.prepare_packed_target_direct(
                                     self.draft,
                                     np.array([node.req_pool_idx for node in nodes], dtype=np.int32),
@@ -1936,14 +1934,14 @@ class _DraftEngine:
                 ):
                     _, bs_buckets, _ = self.draft.get_precompile_paddings()
                     ms_bucket, _ = pad_to_bucket(len(nodes), bs_buckets)
-                    cand_steps = self._candidate_limit(selected[0][1], selected[0][2])
+                    cand_steps = self.draft_tokens
                     page_size = self.draft_allocator.page_size
                     if (
                         ms_bucket in (4, 8, 16)
                         and cand_steps >= 2
                         and page_size > 1
                         and all(
-                            self._candidate_limit(st, nd) == cand_steps
+                            self._candidate_limit(st, nd) >= cand_steps
                             for _, st, nd, _, _ in selected
                         )
                         and all(
