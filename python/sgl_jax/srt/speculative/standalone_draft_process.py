@@ -15,6 +15,7 @@ from sgl_jax.srt.speculative.standalone_protocol import (
     ErrorMessage,
     GenerateRequest,
     OpenRequest,
+    OutcomeBatchMessage,
     OutcomeMessage,
     PlanBatchRequest,
     PlanRequest,
@@ -174,6 +175,27 @@ def run_standalone_draft_process(
                         identity = (command.key.client_id, command.key.rid)
                         if keys.get(identity) == command.key:
                             engine.plan(command.key, command.round_id, command.candidates)
+                    elif isinstance(command, OutcomeBatchMessage):
+                        batch_items = []
+                        for item in command.outcomes:
+                            identity = (item.key.client_id, item.key.rid)
+                            if keys.get(identity) != item.key:
+                                continue
+                            batch_items.append(
+                                (
+                                    item.key,
+                                    item.round_id,
+                                    item.tokens,
+                                    item.accepted_length,
+                                    item.recovery_token,
+                                    item.finished,
+                                    item.next_candidate_count,
+                                    item.next_plan_candidates,
+                                )
+                            )
+                            if item.finished:
+                                keys.pop(identity, None)
+                        engine.commit_batch(batch_items)
                     elif isinstance(command, OutcomeMessage):
                         identity = (command.key.client_id, command.key.rid)
                         if keys.get(identity) != command.key:

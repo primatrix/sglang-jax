@@ -56,6 +56,11 @@ class OutcomeMessage:
 
 
 @dataclass(frozen=True, slots=True)
+class OutcomeBatchMessage:
+    outcomes: tuple[OutcomeMessage, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class DiscardRequest:
     key: RequestKey
 
@@ -85,6 +90,7 @@ type DraftCommand = (
     | PlanRequest
     | PlanBatchRequest
     | OutcomeMessage
+    | OutcomeBatchMessage
     | DiscardRequest
     | SnapshotRequest
     | ProfileRequest

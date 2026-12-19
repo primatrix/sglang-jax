@@ -842,116 +842,156 @@ class _DraftEngine:
                 accepted_length=accepted_length,
                 bonus=recovery_token,
             )
-        publication = None
         with self.condition:
-            state = self.requests.get(request_key)
-            if state is None:
-                return
-            expected_round = state.round_id + len(state.deferred_outcomes)
-            if expected_round != round_id:
-                self.stats["stale_outcomes"] += 1
-                return
-            tokens = tuple(int(token) for token in tokens)
-            if (
-                not state.deferred_outcomes
-                and accepted_length is not None
-                and recovery_token is not None
-            ):
-                state.pending_outcome = (accepted_length, recovery_token)
-            direct_branch = (
-                self.mode == "ssd"
-                and state.inflight_cohorts
-                and not state.deferred_outcomes
-                and not finished
-                and state.pending_outcome is not None
-                and state.pending_outcome in state.branches
+            publication = self._commit_locked(
+                request_key,
+                round_id,
+                tokens,
+                accepted_length,
+                recovery_token,
+                finished,
+                next_candidate_count,
+                next_plan_candidates,
             )
-            if (
-                self.mode == "ssd"
-                and (state.inflight_cohorts or state.deferred_outcomes)
-                and not direct_branch
-            ):
-                # Do not clear branches or replace the active node while the
-                # producer still owns device futures from this request.
-                # Queue outcomes in FIFO order so multi-round partial fallbacks
-                # never drop round N+1 while round N is fenced.
-                state.deferred_outcomes.append(
-                    (
-                        round_id,
-                        tokens,
-                        accepted_length,
-                        recovery_token,
-                        finished,
-                        next_candidate_count,
-                        tuple(next_plan_candidates) if next_plan_candidates is not None else None,
-                    )
-                )
-                self.stats["outcomes_fenced"] += 1
-                if timing.enabled():
-                    timing.event("draft.outcome_deferred", **timing.identity(request_key, round_id))
-                self.condition.notify_all()
-                return
-            tokens = list(tokens)
-            if self.mode == "serial":
-                accepted = state.pending_outcome[0] if state.pending_outcome is not None else 0
-                keep = len(state.active.stream.committed) + accepted
-                self.draft_kv.truncate(state.active, keep)
-                state.active.stream.commit(tokens)
-                state.window = None
-                state.pending_outcome = None
-                self.stats["serial_commits"] += 1
-                if finished:
-                    self.draft_kv.free(state.active)
-                    del self.requests[request_key]
-                else:
-                    state.round_id += 1
-                return
-            if finished:
-                del self.requests[request_key]
-            else:
-                status = state.commit(tokens, preserve_inflight=bool(direct_branch))
-                self.stats[status] += 1
-                if timing.enabled():
-                    timing.event(
-                        "draft.promote",
-                        **timing.identity(request_key, round_id),
-                        status=status,
-                        node=id(state.active),
-                        available=state.active.stream.ahead,
-                        accepted_length=accepted_length,
-                        bonus=recovery_token,
-                    )
-                state.round_id += 1
-                if next_plan_candidates:
-                    state.plan(list(next_plan_candidates))
-                candidate_count = (
-                    len(state.active.stream.candidates)
-                    if not state.active.external_candidates
-                    else 0
-                )
-                required = (
-                    self.draft_tokens if next_candidate_count is None else next_candidate_count
-                )
-                if candidate_count:
-                    publication = (
-                        request_key,
-                        state.round_id,
-                        tuple(islice(state.active.stream.candidates, self.draft_tokens)),
-                    )
-                    self.stats["branch_candidate_publications"] += 1
-                    self.stats["active_candidate_available_on_outcome"] += 1
-                    if required > 0 and candidate_count >= required:
-                        self.stats["active_candidate_ready_on_outcome"] += 1
-                    elif required > 0:
-                        self.stats["active_candidate_partial_on_outcome"] += 1
-                if required > 0 and candidate_count < required:
-                    # The repaired/promoted active path does not yet have the
-                    # number of candidates needed by the next Target round.
-                    state.repair_started_at = time.perf_counter()
-                    self.stats["active_path_repairs"] += 1
             self.condition.notify_all()
         if publication is not None:
             self.publish(*publication, False, False)
+
+    def commit_batch(
+        self,
+        outcomes: Sequence[
+            tuple[
+                RequestKey,
+                int,
+                Sequence[int],
+                int | None,
+                int | None,
+                bool,
+                int | None,
+                Sequence[int] | None,
+            ]
+        ],
+    ) -> None:
+        """Apply a whole Target verify batch of outcomes under one lock & notify."""
+        if not outcomes:
+            return
+        publications = []
+        with self.condition:
+            for item in outcomes:
+                pub = self._commit_locked(*item)
+                if pub is not None:
+                    publications.append(pub)
+            self.condition.notify_all()
+        for pub in publications:
+            self.publish(*pub, False, False)
+
+    def _commit_locked(
+        self,
+        request_key: RequestKey,
+        round_id: int,
+        tokens: Sequence[int],
+        accepted_length: int | None = None,
+        recovery_token: int | None = None,
+        finished: bool = False,
+        next_candidate_count: int | None = None,
+        next_plan_candidates: Sequence[int] | None = None,
+    ):
+        publication = None
+        state = self.requests.get(request_key)
+        if state is None:
+            return None
+        expected_round = state.round_id + len(state.deferred_outcomes)
+        if expected_round != round_id:
+            self.stats["stale_outcomes"] += 1
+            return None
+        tokens_t = tuple(int(token) for token in tokens)
+        if (
+            not state.deferred_outcomes
+            and accepted_length is not None
+            and recovery_token is not None
+        ):
+            state.pending_outcome = (accepted_length, recovery_token)
+        direct_branch = (
+            self.mode == "ssd"
+            and state.inflight_cohorts
+            and not state.deferred_outcomes
+            and not finished
+            and state.pending_outcome is not None
+            and state.pending_outcome in state.branches
+        )
+        if (
+            self.mode == "ssd"
+            and (state.inflight_cohorts or state.deferred_outcomes)
+            and not direct_branch
+        ):
+            state.deferred_outcomes.append(
+                (
+                    round_id,
+                    tokens_t,
+                    accepted_length,
+                    recovery_token,
+                    finished,
+                    next_candidate_count,
+                    tuple(next_plan_candidates) if next_plan_candidates is not None else None,
+                )
+            )
+            self.stats["outcomes_fenced"] += 1
+            if timing.enabled():
+                timing.event("draft.outcome_deferred", **timing.identity(request_key, round_id))
+            return None
+        tokens_list = list(tokens_t)
+        if self.mode == "serial":
+            accepted = state.pending_outcome[0] if state.pending_outcome is not None else 0
+            keep = len(state.active.stream.committed) + accepted
+            self.draft_kv.truncate(state.active, keep)
+            state.active.stream.commit(tokens_list)
+            state.window = None
+            state.pending_outcome = None
+            self.stats["serial_commits"] += 1
+            if finished:
+                self.draft_kv.free(state.active)
+                del self.requests[request_key]
+            else:
+                state.round_id += 1
+            return None
+        if finished:
+            del self.requests[request_key]
+        else:
+            status = state.commit(tokens_list, preserve_inflight=bool(direct_branch))
+            self.stats[status] += 1
+            if timing.enabled():
+                timing.event(
+                    "draft.promote",
+                    **timing.identity(request_key, round_id),
+                    status=status,
+                    node=id(state.active),
+                    available=state.active.stream.ahead,
+                    accepted_length=accepted_length,
+                    bonus=recovery_token,
+                )
+            state.round_id += 1
+            if next_plan_candidates:
+                state.plan(list(next_plan_candidates))
+            candidate_count = (
+                len(state.active.stream.candidates) if not state.active.external_candidates else 0
+            )
+            required = self.draft_tokens if next_candidate_count is None else next_candidate_count
+            if candidate_count:
+                publication = (
+                    request_key,
+                    state.round_id,
+                    tuple(islice(state.active.stream.candidates, self.draft_tokens)),
+                )
+                self.stats["branch_candidate_publications"] += 1
+                self.stats["active_candidate_available_on_outcome"] += 1
+                if required > 0 and candidate_count >= required:
+                    self.stats["active_candidate_ready_on_outcome"] += 1
+                elif required > 0:
+                    self.stats["active_candidate_partial_on_outcome"] += 1
+            if required > 0 and candidate_count < required:
+                state.repair_started_at = time.perf_counter()
+                self.stats["active_path_repairs"] += 1
+        return publication
 
     @partial(jax.profiler.annotate_function, name="standalone/draft/discard_request")
     def discard(self, request_key: RequestKey) -> None:

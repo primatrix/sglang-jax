@@ -38,6 +38,7 @@ from sgl_jax.srt.speculative.standalone_protocol import (
     GenerateBatchRequest,
     GenerateRequest,
     OpenRequest,
+    OutcomeBatchMessage,
     OutcomeMessage,
     PlanBatchRequest,
     PlanRequest,
@@ -366,6 +367,8 @@ class StandaloneWorker:
     def open(self, req: Req) -> None:
         if req.rid in self.requests or not self.eligible(req):
             return
+        if self.mode == "ssd" and getattr(self, "_pending_early_outcomes", None):
+            self._flush_early_outcomes()
         command = None
         with self.condition:
             if req.rid not in self.requests:
@@ -378,6 +381,8 @@ class StandaloneWorker:
 
     @partial(jax.profiler.annotate_function, name="standalone/target/commit_and_send_outcome")
     def commit(self, req: Req, previous_output_len: int) -> None:
+        if self.mode == "ssd" and getattr(self, "_pending_early_outcomes", None):
+            self._flush_early_outcomes()
         command = None
         with self.condition:
             state = self.requests.get(req.rid)
@@ -750,8 +755,20 @@ class StandaloneWorker:
         )
         self.stats["ssd_overlap_launches"] += 1
 
+    def _flush_early_outcomes(self) -> None:
+        pending = getattr(self, "_pending_early_outcomes", None)
+        if not pending:
+            return
+        outcomes = tuple(pending)
+        pending.clear()
+        if len(outcomes) == 1:
+            self.transport.send(outcomes[0])
+        else:
+            self.transport.send(OutcomeBatchMessage(outcomes))
+
     @partial(jax.profiler.annotate_function, name="standalone/ssd/target/round")
     def verify(self, batch: ScheduleBatch, *, on_submitted=None) -> VerifyResult | None:
+        self._flush_early_outcomes()
         info = batch.reqs_info[0]
         reqs = info.reqs
         if not reqs or len(reqs) > self.max_width or any(not self.eligible(req) for req in reqs):
@@ -1137,7 +1154,7 @@ class StandaloneWorker:
                     next_limit = self._next_candidate_count(req)
                     req_finished = getattr(req, "finished", lambda: False)()
                     plan_cands: tuple[int, ...] | None = None
-                    if self._pending_overlap is not None and not req_finished and next_limit > 0:
+                    if not req_finished and next_limit > 0:
                         next_cands = (
                             state.candidates[len(tokens_tuple) :]
                             if state.candidates[: len(tokens_tuple)] == tokens_tuple
@@ -1174,7 +1191,15 @@ class StandaloneWorker:
                     bonus=early_command.recovery_token,
                     bundled_plan=early_command.next_plan_candidates is not None,
                 )
-            self.transport.send(early_command)
+            if len(info.reqs) <= 1:
+                self.transport.send(early_command)
+            else:
+                buf = getattr(self, "_pending_early_outcomes", None)
+                if buf is None:
+                    buf = self._pending_early_outcomes = []
+                buf.append(early_command)
+                if index >= len(info.reqs) - 1:
+                    self._flush_early_outcomes()
 
     def profile_draft(
         self,
