@@ -22,6 +22,32 @@ def test_empty_table_returns_none():
     assert get_tuned_block_sizes_v3("d", jnp.bfloat16, jnp.bfloat16, 32, 1, 128, 256, 64) is None
 
 
+def test_qwen3_draft_tp2_short_decode_uses_512_token_kv_tile(monkeypatch):
+    from sgl_jax.srt.kernels.ragged_paged_attention import tuned_block_sizes_v3 as mod
+
+    monkeypatch.setattr(mod, "get_tpu_version", lambda: 7)
+    monkeypatch.setattr(
+        mod,
+        "get_simplified_key",
+        lambda ps, q_dt, kv_dt, q_h, kv_h, hd, mnt: (
+            "TPU v7",
+            "bfloat16",
+            "bfloat16",
+            q_h,
+            kv_h,
+            hd,
+            ps,
+            mnt,
+        ),
+    )
+    assert mod.get_tuned_block_sizes_v3("d", jnp.bfloat16, jnp.bfloat16, 8, 4, 128, 128, 16) == (
+        1,
+        512,
+        1,
+        512,
+    )
+
+
 def test_lookup_hit_returns_tuple(monkeypatch):
     from sgl_jax.srt.kernels.ragged_paged_attention import tuned_block_sizes_v3 as mod
 

@@ -456,6 +456,30 @@ def _limit_draft_execution_batch(worker, max_rows: int) -> None:
     manager.cache_loc_buckets = manager._compute_cache_loc_buckets()
 
 
+def _pack_page_copy_pairs(
+    copies: Sequence[tuple[int, int]], bucket: int | None = None
+) -> np.ndarray:
+    """Pack page copies, using a compact single-source form when possible."""
+    pairs = np.asarray(copies, dtype=np.int32)
+    if pairs.ndim != 2 or pairs.shape[1] != 2 or not len(pairs):
+        raise ValueError(f"expected non-empty (source, destination) pairs, got {pairs.shape}")
+    pairs = pairs[np.argsort(pairs[:, 1], kind="stable")]
+    bucket = bucket or (1 << (len(pairs) - 1).bit_length())
+    if bucket < len(pairs):
+        raise ValueError(f"copy bucket {bucket} is smaller than {len(pairs)} pairs")
+    if (
+        len(pairs) == bucket
+        and np.all(pairs[:, 0] == pairs[0, 0])
+        and (bucket == 1 or np.all(np.diff(pairs[:, 1]) > 0))
+    ):
+        packed = np.empty(1 + bucket, dtype=np.int32)
+        packed[0] = pairs[0, 0]
+        packed[1:] = pairs[:, 1]
+        return packed
+    padded = np.pad(pairs, ((0, bucket - len(pairs)), (0, 0)), constant_values=0)
+    return np.ascontiguousarray(padded.T)
+
+
 @partial(
     jax.jit,
     donate_argnums=(0,),
@@ -1635,14 +1659,7 @@ class _DraftEngine:
                                 if len(copies) <= draft_bs_bucket
                                 else (1 << (len(copies) - 1).bit_length())
                             )
-                            pairs = np.asarray(copies, dtype=np.int32)
-                            pairs = pairs[np.argsort(pairs[:, 1], kind="stable")]
-                            padded = np.pad(
-                                pairs,
-                                ((0, bucket - len(pairs)), (0, 0)),
-                                constant_values=0,
-                            )
-                            pairs_host = np.ascontiguousarray(padded.T)
+                            pairs_host = _pack_page_copy_pairs(copies, bucket)
                             sharding = getattr(self.draft, "_ssd_page_copy_sharding", None)
                             if sharding is None:
                                 sharding = self.draft._ssd_page_copy_sharding = NamedSharding(

@@ -35,6 +35,15 @@ from sgl_jax.srt.speculative.standalone_protocol import (
 from sgl_jax.srt.speculative.standalone_worker import StandaloneWorker, _TargetRequest
 
 
+def test_pack_page_copy_pairs_uses_single_source_broadcast_form():
+    packed = module._pack_page_copy_pairs([(7, 11), (7, 13), (7, 19), (7, 23)], bucket=4)
+    np.testing.assert_array_equal(packed, np.array([7, 11, 13, 19, 23], dtype=np.int32))
+
+    mixed = module._pack_page_copy_pairs([(7, 11), (8, 13), (7, 19)], bucket=4)
+    assert mixed.shape == (2, 4)
+    np.testing.assert_array_equal(mixed[:, :3], np.array([[7, 8, 7], [11, 13, 19]], dtype=np.int32))
+
+
 def memory(page_size=4):
     pool = ReqToTokenPool(32, 128)
     allocator = (
