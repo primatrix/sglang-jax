@@ -46,6 +46,12 @@ def test_qwen3_draft_tp2_short_decode_uses_512_token_kv_tile(monkeypatch):
         1,
         512,
     )
+    assert mod.get_tuned_block_sizes_v3("d", jnp.bfloat16, jnp.bfloat16, 8, 4, 128, 128, 8) == (
+        1,
+        512,
+        1,
+        512,
+    )
 
 
 def test_lookup_hit_returns_tuple(monkeypatch):

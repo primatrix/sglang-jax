@@ -303,7 +303,9 @@ TUNED_BLOCK_SIZES_V3: dict[str, dict[tuple, tuple[int, int, int, int]]] = {
         ("d", None, "bfloat16", "bfloat16", 8, 2, 128, 256, 128): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 8, 2, 128, 256, 512): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 1): (1, 512, 1, 512),
-        ("d", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 8): (1, 2048, 1, 2048),
+        # The 8-row SSD Draft bucket has the same seq=512 short-context
+        # footprint as the 16-row bucket; keep it off the 2048-token fallback.
+        ("d", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 8): (1, 512, 1, 512),
         ("d", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 32): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 128): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 512): (1, 2048, 1, 2048),
@@ -1333,11 +1335,11 @@ TUNED_BLOCK_SIZES_V3: dict[str, dict[tuple, tuple[int, int, int, int]]] = {
         ("d", None, "bfloat16", "bfloat16", 8, 2, 128, 256, 128): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 8, 2, 128, 256, 512): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 1): (1, 512, 1, 512),
-        ("d", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 8): (1, 2048, 1, 2048),
-        # SSD Draft decode uses a 16-row bucket over short (<=512-token)
+        # SSD Draft decode uses 8/16-row buckets over short (<=512-token)
         # contexts. The generic fallback sees the configured 2048-token
         # context and selects a 2048-token KV tile, doing four times the
         # useful work for the measured seq=512 case.
+        ("d", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 8): (1, 512, 1, 512),
         ("d", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 16): (1, 512, 1, 512),
         ("d", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 32): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 128): (1, 2048, 1, 2048),
