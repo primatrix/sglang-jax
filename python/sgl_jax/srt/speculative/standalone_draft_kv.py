@@ -23,11 +23,13 @@ class DraftKV:
         pool: Any,
         allocator: BaseTokenToKVPoolAllocator,
         copy_pages: Callable[[int, int], None] | None = None,
+        copy_page_tokens: Callable[[int, int, int], None] | None = None,
     ) -> None:
         self.pool = pool
         self.allocator = allocator
         self.references: Counter[int] = Counter()
         self.copy_pages = copy_pages
+        self.copy_page_tokens = copy_page_tokens
 
     @partial(jax.profiler.annotate_function, name="standalone/draft/kv/inherit_prefix")
     def initialize(self, node: DraftNode) -> bool:
@@ -59,7 +61,7 @@ class DraftKV:
                 self.references.update(int(slot) // size for slot in slots[::size])
             # Complete pages remain shared and read-only. Copy the partial page
             # on device instead of replaying up to page_size - 1 model inputs.
-            if self.copy_pages is not None and common > keep:
+            if (self.copy_pages is not None or self.copy_page_tokens is not None) and common > keep:
                 if isinstance(self.allocator, PagedTokenToKVPoolAllocator):
                     page_slots = self.allocator.alloc(size)
                     if page_slots is None:
@@ -72,7 +74,10 @@ class DraftKV:
                     dest_page = int(page_slots[0]) // size
                     self.references[dest_page] += 1
                     source_page = int(self.pool.req_to_token[source.req_pool_idx, keep]) // size
-                    self.copy_pages(source_page, dest_page)
+                    if self.copy_page_tokens is not None:
+                        self.copy_page_tokens(source_page, dest_page, common - keep)
+                    elif self.copy_pages is not None:
+                        self.copy_pages(source_page, dest_page)
                     node.processed = source.processed[:common]
                 else:
                     node.processed = source.processed[:keep]
@@ -81,7 +86,11 @@ class DraftKV:
                         self.free(node)
                         return False
                     source_page = int(self.pool.req_to_token[source.req_pool_idx, keep]) // size
-                    self.copy_pages(source_page, int(tail[0]) // size)
+                    dest_page = int(tail[0]) // size
+                    if self.copy_page_tokens is not None:
+                        self.copy_page_tokens(source_page, dest_page, common - keep)
+                    elif self.copy_pages is not None:
+                        self.copy_pages(source_page, dest_page)
                     node.processed = source.processed[:common]
             else:
                 node.processed = source.processed[:keep]

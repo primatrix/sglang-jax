@@ -1142,14 +1142,17 @@ def _build_standalone_draft_step(candidate_ranker):
             with jax.named_scope("fused_copy_private_pages"):
                 kv_pool = memory_pools.token_to_kv_pool
                 if page_copy_pairs.ndim == 1:
-                    # Branch fanout usually copies one parent tail page to many
-                    # private pages. Read the source once per layer and broadcast
-                    # it through one unique-index scatter.
+                    # Every one-dimensional form has a trailing mode marker. A
+                    # value of one means only token zero of the tail page is
+                    # valid, which avoids transferring the unused remainder of
+                    # a 128-token page.
                     src = page_copy_pairs[0]
-                    destinations = page_copy_pairs[1:]
+                    destinations = page_copy_pairs[1:-1]
                     count = destinations.shape[0]
-                    kv_pool.kv_buffer = [
-                        buffer.at[destinations].set(
+                    single_token_copy = page_copy_pairs[-1] == 1
+
+                    def copy_buffer(buffer):
+                        full_page = buffer.at[destinations].set(
                             jnp.broadcast_to(
                                 jax.lax.dynamic_index_in_dim(buffer, src, axis=0, keepdims=True),
                                 (count, *buffer.shape[1:]),
@@ -1158,8 +1161,23 @@ def _build_standalone_draft_step(candidate_ranker):
                             indices_are_sorted=True,
                             unique_indices=True,
                         )
-                        for buffer in kv_pool.kv_buffer
-                    ]
+                        first_token = buffer.at[destinations, 0].set(
+                            jnp.broadcast_to(
+                                jax.lax.dynamic_index_in_dim(buffer, src, axis=0)[0, 0],
+                                (count, *buffer.shape[2:]),
+                            ),
+                            out_sharding=jax.typeof(buffer).sharding,
+                            indices_are_sorted=True,
+                            unique_indices=True,
+                        )
+                        return jax.lax.cond(
+                            single_token_copy,
+                            lambda _: first_token,
+                            lambda _: full_page,
+                            operand=None,
+                        )
+
+                    kv_pool.kv_buffer = [copy_buffer(buffer) for buffer in kv_pool.kv_buffer]
                 else:
                     sources = page_copy_pairs[0]
                     destinations = page_copy_pairs[1]

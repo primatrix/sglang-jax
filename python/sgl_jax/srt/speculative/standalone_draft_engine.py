@@ -457,7 +457,9 @@ def _limit_draft_execution_batch(worker, max_rows: int) -> None:
 
 
 def _pack_page_copy_pairs(
-    copies: Sequence[tuple[int, int]], bucket: int | None = None
+    copies: Sequence[tuple[int, int]],
+    bucket: int | None = None,
+    copy_lengths: Sequence[int] | None = None,
 ) -> np.ndarray:
     """Pack page copies, using a compact single-source form when possible."""
     pairs = np.asarray(copies, dtype=np.int32)
@@ -467,14 +469,23 @@ def _pack_page_copy_pairs(
     bucket = bucket or (1 << (len(pairs) - 1).bit_length())
     if bucket < len(pairs):
         raise ValueError(f"copy bucket {bucket} is smaller than {len(pairs)} pairs")
+    single_token = (
+        copy_lengths is not None
+        and len(copy_lengths) == len(pairs)
+        and np.all(np.asarray(copy_lengths) == 1)
+    )
     if (
         len(pairs) == bucket
         and np.all(pairs[:, 0] == pairs[0, 0])
         and (bucket == 1 or np.all(np.diff(pairs[:, 1]) > 0))
     ):
-        packed = np.empty(1 + bucket, dtype=np.int32)
+        # Keep a trailing mode marker in every one-dimensional form. This
+        # distinguishes the old full-page form from the single-token form even
+        # for the one-destination bucket.
+        packed = np.empty(2 + bucket, dtype=np.int32)
         packed[0] = pairs[0, 0]
-        packed[1:] = pairs[:, 1]
+        packed[1 : 1 + bucket] = pairs[:, 1]
+        packed[-1] = 1 if single_token else 0
         return packed
     padded = np.pad(pairs, ((0, bucket - len(pairs)), (0, 0)), constant_values=0)
     return np.ascontiguousarray(padded.T)
@@ -629,10 +640,12 @@ class _DraftEngine:
             raise ValueError("STANDALONE requires a Qwen3 draft with the target vocabulary size")
         self.draft_pool, self.draft_allocator = self.draft.get_memory_pool()
         self.pending_page_copies: list[tuple[int, int]] = []
+        self.pending_page_copy_lengths: list[int] = []
         self.draft_kv = DraftKV(
             self.draft_pool,
             self.draft_allocator,
             self._queue_page_copy,
+            self._queue_page_copy_tokens,
         )
         if self.mode == "ssd":
             branch_count = (
@@ -670,6 +683,14 @@ class _DraftEngine:
             if source == copied:
                 source = original
         self.pending_page_copies.append((source, destination))
+
+    def _queue_page_copy_tokens(self, source: int, destination: int, length: int) -> None:
+        """Queue a tail-page copy and retain the valid token count."""
+        for original, copied in reversed(self.pending_page_copies):
+            if source == copied:
+                source = original
+        self.pending_page_copies.append((source, destination))
+        self.pending_page_copy_lengths.append(int(length))
 
     @partial(jax.profiler.annotate_function, name="standalone/draft/precompile_model")
     def _precompile_draft(self) -> None:
@@ -1659,7 +1680,9 @@ class _DraftEngine:
                                 if len(copies) <= draft_bs_bucket
                                 else (1 << (len(copies) - 1).bit_length())
                             )
-                            pairs_host = _pack_page_copy_pairs(copies, bucket)
+                            pairs_host = _pack_page_copy_pairs(
+                                copies, bucket, self.pending_page_copy_lengths
+                            )
                             sharding = getattr(self.draft, "_ssd_page_copy_sharding", None)
                             if sharding is None:
                                 sharding = self.draft._ssd_page_copy_sharding = NamedSharding(
@@ -1689,6 +1712,7 @@ class _DraftEngine:
                             )
                             self.stats["draft_private_copy_batches"] += 1
                             copies.clear()
+                            self.pending_page_copy_lengths.clear()
                     reserve_started = time.perf_counter()
                     slots = self.draft_kv.allocate(nodes, inputs)
                     self.stats["draft_kv_reserve_us"] += int(
