@@ -393,10 +393,7 @@ def _dispatch_draft_step(
         _build_standalone_draft_step,
         _prepare_device_array,
     )
-    from sgl_jax.srt.speculative.standalone_verify import (
-        _AotStep,
-        _get_or_pack_static_weights,
-    )
+    from sgl_jax.srt.speculative.standalone_verify import _AotStep
 
     runner = worker.model_runner
     if batch.forward_mode.is_decode() and previous_ranked is None:
@@ -406,17 +403,14 @@ def _dispatch_draft_step(
             NamedSharding(worker.mesh, P("data", None)),
         )
     if not hasattr(worker, "_ssd_step"):
-        packed_leaves, unpack_plan = _get_or_pack_static_weights(worker)
         step = _build_standalone_draft_step(
-            lambda logits: _draft_topk(logits, worker.mesh, _DRAFT_TOPK),
-            unpack_plan=unpack_plan,
+            lambda logits: _draft_topk(logits, worker.mesh, _DRAFT_TOPK)
         )
         worker._ssd_step = _AotStep(
             step,
             worker,
             "ssd-draft-step",
             compiler_options_fn=decode_no_sc_gather_compiler_options_fn(),
-            model_leaves=packed_leaves,
         )
     step = worker._ssd_step
     with jax.set_mesh(worker.mesh), timing.span("draft.jit_dispatch"):
@@ -1437,13 +1431,12 @@ class _DraftEngine:
         k = self.draft_tokens
         dp_peers = int(getattr(self, "dp_peers", 1))
         effective_cap = min(self.draft_batch_limit, 16 if (dp_peers >= 2 or active_reqs > 1) else 8)
-        if active_reqs == 1 and dp_peers >= 2 and effective_cap >= 16 and k in (3, 4):
+        if active_reqs == 1 and dp_peers >= 2 and effective_cap >= 16 and k == 3:
             # Under DP2, 1 req/shard corresponds to Target BS=2 (10.5 ms window),
-            # where bs=16 (~8.0 ms) fits cleanly and lifts per-req b_hit to ~92.9%
-            # (joint BS=2 hit rate ~86.3%, enabling BS=2 Overlap-1).
-            if k == 3:
-                return {0: 5, 1: 4, 2: 4, 3: 3}
-            return {0: 4, 1: 3, 2: 3, 3: 3, 4: 3}
+            # where bs=16 (~8.0 ms at K=3) fits cleanly and lifts per-req b_hit to ~92.4%.
+            # At K=4, fall through to bs=8 ({0:2,1:2,2:1,3:1,4:2}, ~6.0 ms) so 4 steps
+            # stay well inside BS=2's Target window instead of overflowing at ~12 ms.
+            return {0: 5, 1: 4, 2: 4, 3: 3}
         if active_reqs * 8 <= effective_cap and 3 <= k <= 6:
             if k == 3:
                 return {0: 2, 1: 2, 2: 2, 3: 2}
@@ -1457,6 +1450,10 @@ class _DraftEngine:
                 extra -= 1
                 pos = (pos + 1) % k
             return budget
+        if active_reqs * 4 <= effective_cap and k == 4:
+            # At 4 reqs/shard (BS=8 under DP2) with K=4, use 4 branches/req (bs=16)
+            # covering acc=0, 1, 2, 4 instead of falling back to 2 branches/req.
+            return {0: 1, 1: 1, 2: 1, 4: 1}
         if active_reqs * (k + 1) <= effective_cap:
             return None
         if active_reqs * 2 <= effective_cap:

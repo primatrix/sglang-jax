@@ -929,17 +929,7 @@ def _map_eagle3_token_ids(token_ids, hot_token_ids):
     return hot_token_ids[token_ids]
 
 
-def _unpack_model_leaves(model_leaves, unpack_plan):
-    """Restore per-layer weight leaves from stacked static groups (zero-cost XLA slices)."""
-    if unpack_plan is None:
-        return model_leaves
-    return tuple(
-        model_leaves[p_idx] if s_idx is None else model_leaves[p_idx][s_idx]
-        for p_idx, s_idx in unpack_plan
-    )
-
-
-def _build_standalone_target_step(unpack_plan=None):
+def _build_standalone_target_step():
     """Use the framework's model/KV pytree directly for SSD greedy verification."""
 
     @partial(jax.jit, donate_argnames=["memory_pools"], static_argnames=["model_state_def"])
@@ -957,9 +947,7 @@ def _build_standalone_target_step(unpack_plan=None):
             forward_batch, logits_metadata = _unpack_standalone_verify(
                 forward_batch, logits_metadata, packed_inputs
             )
-        state = jax.tree_util.tree_unflatten(
-            model_state_def, _unpack_model_leaves(model_leaves, unpack_plan)
-        )
+        state = jax.tree_util.tree_unflatten(model_state_def, model_leaves)
         model = nnx.merge(model_def, state)
         output, updates, _, _ = model(forward_batch, memory_pools, logits_metadata)
         with jax.named_scope("greedy_predictions"):
@@ -1045,7 +1033,7 @@ def _resolve_ssd_overlap_packed(
     return patched
 
 
-def _build_standalone_target_overlap_step(width: int, unpack_plan=None):
+def _build_standalone_target_overlap_step(width: int):
     """Speculative Overlap-1 Target verify step resolving branches on device."""
 
     @partial(jax.jit, donate_argnames=["memory_pools"], static_argnames=["model_state_def"])
@@ -1069,9 +1057,7 @@ def _build_standalone_target_overlap_step(width: int, unpack_plan=None):
         forward_batch, logits_metadata = _unpack_standalone_verify(
             forward_batch, logits_metadata, packed
         )
-        state = jax.tree_util.tree_unflatten(
-            model_state_def, _unpack_model_leaves(model_leaves, unpack_plan)
-        )
+        state = jax.tree_util.tree_unflatten(model_state_def, model_leaves)
         model = nnx.merge(model_def, state)
         output, updates, _, _ = model(forward_batch, memory_pools, logits_metadata)
         with jax.named_scope("greedy_predictions"):
@@ -1132,7 +1118,7 @@ def _unpack_standalone_verify(forward, logits, packed):
     return forward, logits
 
 
-def _build_standalone_draft_step(candidate_ranker, unpack_plan=None):
+def _build_standalone_draft_step(candidate_ranker):
     """Fuse metadata, one full-model forward and ranking, with a device token handoff.
 
     SSD owns the launch boundary between steps. Serial/EAGLE3 retain their
@@ -1174,9 +1160,7 @@ def _build_standalone_draft_step(candidate_ranker, unpack_plan=None):
             forward_batch, logits_metadata = _unpack_standalone_verify(
                 forward_batch, logits_metadata, packed_inputs
             )
-        state = jax.tree_util.tree_unflatten(
-            model_state_def, _unpack_model_leaves(model_leaves, unpack_plan)
-        )
+        state = jax.tree_util.tree_unflatten(model_state_def, model_leaves)
         model = nnx.merge(model_def, state)
         backend = forward_batch.attn_backend
         if previous_ranked is not None:

@@ -1059,7 +1059,7 @@ class StandaloneWorker:
                                 )
                             if any(len(state.candidates) < limit for state, limit in unready):
                                 self.stats["ssd_saguaro_fallbacks"] += 1
-                    elif n_active >= 6:
+                    elif n_active >= (4 if self.draft_tokens >= 4 else 6):
                         quorum = (n_active + 1) // 2
                         partial_fallback = True
                         min_k = min(2, self.draft_tokens)

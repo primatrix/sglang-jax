@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import copy
-import logging
 from collections import Counter
 from functools import partial
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 from jax._src.lib import xla_client as _xc
 from jax.sharding import NamedSharding
@@ -25,96 +23,15 @@ from sgl_jax.srt.speculative.draft_extend_fused import (
 )
 from sgl_jax.srt.utils.common_utils import pad_to_bucket
 
-logger = logging.getLogger(__name__)
-
-
-def _get_or_pack_static_weights(worker, *, min_leaves: int = 64, min_group: int = 4):
-    """Stack identical-shape per-layer weights into 1 array per weight type.
-
-    Reduces PJRT execute_sharded buffer count by ~10x (e.g. Qwen3-32B: 707 -> 14
-    weight arrays; Qwen3-0.6B: 311 -> 14), cutting per-step Host dispatch from
-    ~1.2 ms down to ~0.2 ms with zero extra runtime compute (XLA constant slices).
-    Cached once on ``worker.model_runner`` and shared across Target/Overlap steps.
-    """
-    runner = worker.model_runner
-    cached = getattr(runner, "_ssd_packed_static_weights", None)
-    if cached is not None:
-        return cached
-    leaves = tuple(runner.model_state_leaves)
-    if len(leaves) < min_leaves:
-        res = (leaves, None)
-        runner._ssd_packed_static_weights = res
-        return res
-    try:
-        groups: dict[tuple, list[int]] = {}
-        for idx, leaf in enumerate(leaves):
-            if (
-                isinstance(leaf, _xc.ArrayImpl)
-                and isinstance(leaf.sharding, NamedSharding)
-                and leaf.ndim >= 1
-                and not leaf.sharding.mesh.empty
-            ):
-                key = (leaf.shape, leaf.dtype, leaf.sharding)
-                groups.setdefault(key, []).append(idx)
-        packed_list: list = []
-        unpack_plan: list[tuple[int, int | None] | None] = [None] * len(leaves)
-        stacked_count = 0
-        for (_shape, _dtype, sharding), idxs in groups.items():
-            if len(idxs) >= min_group:
-                mesh = sharding.mesh
-                out_sharding = NamedSharding(mesh, P(None, *sharding.spec))
-                with jax.set_mesh(mesh):
-                    stacked = jax.jit(
-                        lambda arrs: jnp.stack(arrs, axis=0), out_shardings=out_sharding
-                    )([leaves[i] for i in idxs])
-                p_idx = len(packed_list)
-                packed_list.append(stacked)
-                for s_idx, orig_idx in enumerate(idxs):
-                    unpack_plan[orig_idx] = (p_idx, s_idx)
-                stacked_count += len(idxs)
-        if stacked_count == 0:
-            res = (leaves, None)
-            runner._ssd_packed_static_weights = res
-            return res
-        for idx, leaf in enumerate(leaves):
-            if unpack_plan[idx] is None:
-                p_idx = len(packed_list)
-                packed_list.append(leaf)
-                unpack_plan[idx] = (p_idx, None)
-        packed_tuple = tuple(packed_list)
-        plan_tuple = tuple(unpack_plan)
-        logger.info(
-            "SSD static weight stacking: %d leaves -> %d packed arrays (%d stacked)",
-            len(leaves),
-            len(packed_tuple),
-            stacked_count,
-        )
-        res = (packed_tuple, plan_tuple)
-        runner._ssd_packed_static_weights = res
-        return res
-    except Exception as exc:
-        logger.warning("SSD static weight stacking skipped (fallback to unstacked): %s", exc)
-        res = (leaves, None)
-        runner._ssd_packed_static_weights = res
-        return res
-
 
 class _AotStep:
     """Dispatch a standalone step via AotDispatcher to avoid per-arg pjit overhead."""
 
-    def __init__(
-        self,
-        jit_fn,
-        worker,
-        name: str,
-        *,
-        compiler_options_fn=None,
-        model_leaves=None,
-    ):
+    def __init__(self, jit_fn, worker, name: str, *, compiler_options_fn=None):
         from sgl_jax.srt.model_executor.aot_dispatch import AotDispatcher
 
         runner = worker.model_runner
-        leaves = tuple(runner.model_state_leaves) if model_leaves is None else tuple(model_leaves)
+        leaves = tuple(runner.model_state_leaves)
         self._jit_fn = jit_fn
         self.dispatcher = AotDispatcher(
             jit_fn,
@@ -433,12 +350,8 @@ def predict_fused_verify(worker, batch, logits_metadata, packed_inputs=None):
 
     runner = worker.model_runner
     if not hasattr(worker, "_ssd_target_step"):
-        packed_leaves, unpack_plan = _get_or_pack_static_weights(worker)
         worker._ssd_target_step = _AotStep(
-            _build_standalone_target_step(unpack_plan=unpack_plan),
-            worker,
-            "ssd-target-step",
-            model_leaves=packed_leaves,
+            _build_standalone_target_step(), worker, "ssd-target-step"
         )
     step = worker._ssd_target_step
     with jax.set_mesh(worker.mesh), timing.span("target.jit_dispatch"):
@@ -564,12 +477,10 @@ def predict_fused_verify_overlap(
     step_key = (width, num_reqs)
     step = steps.get(step_key)
     if step is None:
-        packed_leaves, unpack_plan = _get_or_pack_static_weights(worker)
         step = steps[step_key] = _AotStep(
-            _build_standalone_target_overlap_step(width, unpack_plan=unpack_plan),
+            _build_standalone_target_overlap_step(width),
             worker,
             f"ssd-target-overlap-w{width}-b{num_reqs}",
-            model_leaves=packed_leaves,
         )
     with jax.set_mesh(worker.mesh), timing.span("target.overlap_jit_dispatch"):
         if hasattr(step.dispatcher, "call_packed_target_overlap"):
