@@ -922,6 +922,24 @@ def test_tail_copy_allocation_failure_can_retry_without_reference_leak():
     assert pool.available_size() == 32
 
 
+def test_tail_copy_token_callback_reports_partial_page_length():
+    pool, allocator, _ = memory(16)
+    copies = []
+    kv = DraftKV(
+        pool,
+        allocator,
+        copy_page_tokens=lambda source, destination, length: copies.append(
+            (source, destination, length)
+        ),
+    )
+    source = DraftNode(DraftStream(list(range(18)), 4))
+    assert kv.initialize(source)
+    assert kv.allocate([source], [source.stream.committed]) is not None
+    child = DraftNode(DraftStream([*range(17), 999], 4), source)
+    assert kv.initialize(child)
+    assert copies and copies[0][2] == 1
+
+
 def test_device_page_copy_with_explicit_tp_sharding():
     import jax
     from jax.sharding import AxisType, Mesh, NamedSharding
