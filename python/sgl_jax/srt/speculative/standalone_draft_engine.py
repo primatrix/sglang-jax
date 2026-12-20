@@ -1558,9 +1558,10 @@ class _DraftEngine:
                 ]
                 # Active-first repair priority: if any request's active path still
                 # needs neural candidates (< draft_tokens), Target is waiting (or
-                # about to wait) on it. Run ONLY urgent active nodes (depth=0)
-                # without mixing speculative branches + tail-page copies into the
-                # repair cohort.
+                # about to wait) on it. Keep active rows first, while allowing one
+                # branch depth into the same cohort so the repair round does not
+                # starve branch prefetch and turn every round into a separate
+                # Draft forward.
                 urgent_active = any(
                     not state.active.failed
                     and not state.active.prefetched
@@ -1571,7 +1572,7 @@ class _DraftEngine:
                     for state in self.requests.values()
                 )
                 max_depth = (
-                    1
+                    2
                     if urgent_active
                     else max((len(nodes) for _, _, nodes in request_nodes), default=0)
                 )
@@ -1582,7 +1583,7 @@ class _DraftEngine:
                         node = nodes[depth]
                         limit = (
                             self.draft_tokens
-                            if urgent_active
+                            if urgent_active and node is state.active
                             else self._candidate_limit(state, node)
                         )
                         if node.failed or node.stream.ahead >= limit:
