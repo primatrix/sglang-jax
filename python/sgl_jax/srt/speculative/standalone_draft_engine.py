@@ -479,13 +479,15 @@ def _pack_page_copy_pairs(
         and np.all(pairs[:, 0] == pairs[0, 0])
         and (bucket == 1 or np.all(np.diff(pairs[:, 1]) > 0))
     ):
-        # Keep a trailing mode marker in every one-dimensional form. This
-        # distinguishes the old full-page form from the single-token form even
-        # for the one-destination bucket.
-        packed = np.empty(2 + bucket, dtype=np.int32)
+        if single_token:
+            packed = np.empty((3, bucket), dtype=np.int32)
+            packed[0] = pairs[0, 0]
+            packed[1] = pairs[:, 1]
+            packed[2] = 1
+            return packed
+        packed = np.empty(1 + bucket, dtype=np.int32)
         packed[0] = pairs[0, 0]
-        packed[1 : 1 + bucket] = pairs[:, 1]
-        packed[-1] = 1 if single_token else 0
+        packed[1:] = pairs[:, 1]
         return packed
     padded = np.pad(pairs, ((0, bucket - len(pairs)), (0, 0)), constant_values=0)
     return np.ascontiguousarray(padded.T)

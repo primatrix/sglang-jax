@@ -37,14 +37,17 @@ from sgl_jax.srt.speculative.standalone_worker import StandaloneWorker, _TargetR
 
 def test_pack_page_copy_pairs_uses_single_source_broadcast_form():
     packed = module._pack_page_copy_pairs([(7, 11), (7, 13), (7, 19), (7, 23)], bucket=4)
-    np.testing.assert_array_equal(packed, np.array([7, 11, 13, 19, 23, 0], dtype=np.int32))
+    np.testing.assert_array_equal(packed, np.array([7, 11, 13, 19, 23], dtype=np.int32))
 
 
 def test_pack_page_copy_pairs_uses_single_token_tail_form():
     packed = module._pack_page_copy_pairs(
         [(7, 11), (7, 13), (7, 19), (7, 23)], bucket=4, copy_lengths=[1, 1, 1, 1]
     )
-    np.testing.assert_array_equal(packed, np.array([7, 11, 13, 19, 23, 1], dtype=np.int32))
+    np.testing.assert_array_equal(
+        packed,
+        np.array([[7, 7, 7, 7], [11, 13, 19, 23], [1, 1, 1, 1]], dtype=np.int32),
+    )
 
     mixed = module._pack_page_copy_pairs([(7, 11), (8, 13), (7, 19)], bucket=4)
     assert mixed.shape == (2, 4)
