@@ -1435,7 +1435,12 @@ TUNED_BLOCK_SIZES_V3: dict[str, dict[tuple, tuple[int, int, int, int]]] = {
         ("d", None, "bfloat16", "bfloat16", 16, 4, 128, 256, 128): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 16, 4, 128, 256, 512): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 1): (1, 512, 1, 512),
-        ("d", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 8): (1, 2048, 1, 2048),
+        # Qwen3-0.6B Draft on a single TP chip exposes 16 query and 8 KV
+        # heads. Keep short decode buckets on the bounded 512-token tile.
+        ("d", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 2): (1, 512, 1, 512),
+        ("d", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 4): (1, 512, 1, 512),
+        ("d", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 8): (1, 512, 1, 512),
+        ("d", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 16): (1, 512, 1, 512),
         ("d", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 32): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 128): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 512): (1, 2048, 1, 2048),
@@ -2073,6 +2078,12 @@ TUNED_BLOCK_SIZES_V3: dict[str, dict[tuple, tuple[int, int, int, int]]] = {
         ("m", None, "bfloat16", "bfloat16", 16, 4, 128, 256, 128): (32, 256, 32, 256),
         ("m", None, "bfloat16", "bfloat16", 16, 4, 128, 256, 512): (32, 256, 32, 256),
         ("m", None, "bfloat16", "bfloat16", 16, 4, 128, 256, 2048): (32, 1024, 32, 1024),
+        # Mixed Draft cohorts use the same short 16q/8kv tile on TP1.
+        ("m", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 1): (1, 512, 1, 512),
+        ("m", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 2): (1, 512, 1, 512),
+        ("m", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 4): (2, 512, 2, 512),
+        ("m", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 8): (4, 512, 4, 512),
+        ("m", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 16): (8, 512, 8, 512),
         ("m", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 32): (32, 256, 32, 256),
         ("m", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 128): (32, 256, 32, 256),
         ("m", None, "bfloat16", "bfloat16", 16, 8, 128, 128, 512): (32, 512, 32, 512),
