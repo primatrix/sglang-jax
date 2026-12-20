@@ -790,11 +790,12 @@ class StandaloneWorker:
         *,
         wait_budget_s: float = 0.0095,
     ) -> None:
-        """Speculatively enqueue Round N+1 for BS=2 while Round N executes on TPU."""
+        """Speculatively enqueue Round N+1 for a packed batch while Round N runs."""
         num_reqs = len(reqs)
         width = self.draft_tokens + 1
         if (
-            num_reqs != 2
+            num_reqs < 2
+            or num_reqs > 8
             or not getattr(self, "enable_target_overlap", False)
             or getattr(self, "_pending_overlap", None) is not None
             or _predict is not _DEFAULT_PREDICT
@@ -1322,7 +1323,7 @@ class StandaloneWorker:
                         int(widths[0]),
                         pending.ids,
                     )
-                elif len(reqs) == 2:
+                elif 2 <= len(reqs) <= 8:
                     self._maybe_launch_overlap_batch(
                         reqs, states, candidates, starts, rows, widths, pending.ids
                     )
@@ -1355,7 +1356,7 @@ class StandaloneWorker:
                         int(widths[0]),
                         ids,
                     )
-                elif len(reqs) == 2:
+                elif 2 <= len(reqs) <= 8:
                     self._maybe_launch_overlap_batch(
                         reqs, states, candidates, starts, rows, widths, ids
                     )
