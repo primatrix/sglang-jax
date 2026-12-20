@@ -1409,8 +1409,13 @@ TUNED_BLOCK_SIZES_V3: dict[str, dict[tuple, tuple[int, int, int, int]]] = {
         ("d", None, "bfloat16", "bfloat16", 16, 1, 256, 256, 128): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 16, 1, 256, 256, 256): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 16, 1, 256, 256, 512): (1, 2048, 1, 2048),
-        ("d", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 1): (1, 1024, 1, 1024),
-        ("d", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 8): (1, 2048, 1, 2048),
+        ("d", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 1): (1, 512, 1, 512),
+        # Qwen3-0.6B Draft on the DP2 TP2 mesh exposes 16 query heads and
+        # 2 KV heads. These short buckets are the actual SSD Draft shapes.
+        ("d", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 2): (1, 512, 1, 512),
+        ("d", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 4): (1, 512, 1, 512),
+        ("d", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 8): (1, 512, 1, 512),
+        ("d", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 16): (1, 512, 1, 512),
         ("d", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 32): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 128): (1, 2048, 1, 2048),
         ("d", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 512): (1, 2048, 1, 2048),
@@ -1995,6 +2000,16 @@ TUNED_BLOCK_SIZES_V3: dict[str, dict[tuple, tuple[int, int, int, int]]] = {
         ("m", None, "bfloat16", "bfloat16", 8, 2, 128, 256, 128): (32, 256, 32, 256),
         ("m", None, "bfloat16", "bfloat16", 8, 2, 128, 256, 512): (32, 512, 32, 512),
         ("m", None, "bfloat16", "bfloat16", 8, 2, 128, 256, 2048): (32, 2048, 32, 2048),
+        # SSD Draft uses the MIXED RPA path for its packed branch batches.
+        # The short decode buckets were previously tuned only for stage "d",
+        # so these shapes fell back to bkv=2048 despite the seq=512 workload.
+        # Keep the query tile aligned with the short-batch heuristic and use
+        # the same 512-token KV tile as the validated short-context decode path.
+        ("m", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 1): (1, 512, 1, 512),
+        ("m", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 2): (1, 512, 1, 512),
+        ("m", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 4): (2, 512, 2, 512),
+        ("m", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 8): (4, 512, 4, 512),
+        ("m", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 16): (8, 512, 8, 512),
         ("m", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 32): (32, 256, 32, 256),
         ("m", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 128): (32, 256, 32, 256),
         ("m", None, "bfloat16", "bfloat16", 8, 4, 128, 128, 512): (32, 512, 32, 512),
@@ -2035,6 +2050,13 @@ TUNED_BLOCK_SIZES_V3: dict[str, dict[tuple, tuple[int, int, int, int]]] = {
         ("m", None, "bfloat16", "bfloat16", 16, 1, 256, 256, 128): (32, 256, 32, 256),
         ("m", None, "bfloat16", "bfloat16", 16, 1, 256, 256, 512): (32, 512, 32, 512),
         ("m", None, "bfloat16", "bfloat16", 16, 1, 256, 256, 2048): (32, 1024, 32, 1024),
+        # SSD Draft uses the MIXED RPA path for packed branch batches. The
+        # short buckets must be tuned for the actual 16q/2kv TP2 signature.
+        ("m", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 1): (1, 512, 1, 512),
+        ("m", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 2): (1, 512, 1, 512),
+        ("m", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 4): (2, 512, 2, 512),
+        ("m", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 8): (4, 512, 4, 512),
+        ("m", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 16): (8, 512, 8, 512),
         ("m", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 32): (32, 256, 32, 256),
         ("m", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 128): (32, 256, 32, 256),
         ("m", None, "bfloat16", "bfloat16", 16, 2, 128, 128, 512): (32, 512, 32, 512),

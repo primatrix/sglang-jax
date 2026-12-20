@@ -54,6 +54,56 @@ def test_qwen3_draft_tp2_short_decode_uses_512_token_kv_tile(monkeypatch):
     )
 
 
+def test_qwen3_draft_tp2_short_mixed_buckets_use_512_token_kv_tile(monkeypatch):
+    from sgl_jax.srt.kernels.ragged_paged_attention import tuned_block_sizes_v3 as mod
+
+    monkeypatch.setattr(mod, "get_tpu_version", lambda: 7)
+    monkeypatch.setattr(
+        mod,
+        "get_simplified_key",
+        lambda ps, q_dt, kv_dt, q_h, kv_h, hd, mnt: (
+            "TPU v7",
+            "bfloat16",
+            "bfloat16",
+            q_h,
+            kv_h,
+            hd,
+            ps,
+            mnt,
+        ),
+    )
+    expected = {
+        1: (1, 512, 1, 512),
+        2: (1, 512, 1, 512),
+        4: (2, 512, 2, 512),
+        8: (4, 512, 4, 512),
+        16: (8, 512, 8, 512),
+    }
+    for max_tokens, block_sizes in expected.items():
+        assert (
+            mod.get_tuned_block_sizes_v3(
+                "m", jnp.bfloat16, jnp.bfloat16, 8, 4, 128, 128, max_tokens
+            )
+            == block_sizes
+        )
+
+    # DP2 TP2 exposes the actual Qwen3-0.6B signature used by the SSD Draft.
+    actual_expected = {
+        1: (1, 512, 1, 512),
+        2: (1, 512, 1, 512),
+        4: (2, 512, 2, 512),
+        8: (4, 512, 4, 512),
+        16: (8, 512, 8, 512),
+    }
+    for max_tokens, block_sizes in actual_expected.items():
+        assert (
+            mod.get_tuned_block_sizes_v3(
+                "m", jnp.bfloat16, jnp.bfloat16, 16, 2, 128, 128, max_tokens
+            )
+            == block_sizes
+        )
+
+
 def test_lookup_hit_returns_tuple(monkeypatch):
     from sgl_jax.srt.kernels.ragged_paged_attention import tuned_block_sizes_v3 as mod
 
